@@ -25,6 +25,13 @@ jobs:
         working-directory: mobile_app
         run: |
           flutter create --platforms=android .
+          python3 -c '
+          p = "android/app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          s = s.replace("<application", "<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <application", 1)
+          s = s.replace("<application", "<application android:usesCleartextTraffic=\"true\"", 1)
+          open(p, "w").write(s)
+          '
           flutter pub get
           flutter build apk --release
 
