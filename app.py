@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import threading
 import tkinter as tk
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -115,6 +116,8 @@ class PhoneMirrorApp:
             main, textvariable=self.status_var, fg="#38BDF8",
             bg="#0F172A", font=("Segoe UI", 9)
         ).pack(anchor="w")
+
+        self._start_trigger_server()
 
     def set_status(self, msg: str) -> None:
         self.root.after(0, lambda: self.status_var.set(msg))
@@ -239,6 +242,33 @@ class PhoneMirrorApp:
             self.set_status("No phone found. Turn on Wireless Debugging or plug USB once.")
 
         threading.Thread(target=run, daemon=True).start()
+
+    def _start_trigger_server(self) -> None:
+        app = self
+
+        class TriggerHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.startswith("/connect"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"status":"connecting"}')
+                    app.root.after(0, app.launch_one_click_wireless)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        def serve() -> None:
+            try:
+                server = HTTPServer(("0.0.0.0", 8765), TriggerHandler)
+                server.serve_forever()
+            except OSError:
+                pass
+
+        threading.Thread(target=serve, daemon=True).start()
 
 
 if __name__ == "__main__":
