@@ -14,6 +14,7 @@ import qrcode
 from PIL import ImageTk
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def find_tools() -> tuple[str, str]:
@@ -36,7 +37,7 @@ class PhoneMirrorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Phone Mirror - Realme 9 SE")
-        self.root.geometry("420x540")
+        self.root.geometry("420x610")
         self.root.resizable(False, False)
         self.root.configure(bg="#0F172A")
 
@@ -151,7 +152,7 @@ class PhoneMirrorApp:
             args = [SCRCPY_EXE]
             if self.on_top_var.get():
                 args.append("--always-on-top")
-            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
             self.set_status("Phone mirror started (check window)")
             _, err = proc.communicate()
             if proc.returncode not in (0, None):
@@ -174,7 +175,7 @@ class PhoneMirrorApp:
 
         def run() -> None:
             self.set_status(f"Connecting to {target}...")
-            res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
+            res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
             out = (res.stdout + res.stderr).strip()
             if "connected" not in out.lower():
                 self.set_status(f"Failed: {out or 'Check IP/Port'}")
@@ -196,13 +197,16 @@ class PhoneMirrorApp:
         args = [SCRCPY_EXE, "-s", serial]
         if self.on_top_var.get():
             args.append("--always-on-top")
-        subprocess.Popen(args)
+        subprocess.Popen(args, creationflags=NO_WINDOW)
 
-    def launch_one_click_wireless(self) -> None:
+    def launch_one_click_wireless(self, phone_ip: str = "") -> None:
+        if phone_ip:
+            self.root.after(0, lambda: self.ip_var.set(phone_ip))
+
         def run() -> None:
             # 1. Check already-connected wireless devices
             self.set_status("Checking connected devices...")
-            devs = subprocess.run([ADB_EXE, "devices"], capture_output=True, text=True).stdout
+            devs = subprocess.run([ADB_EXE, "devices"], capture_output=True, text=True, creationflags=NO_WINDOW).stdout
             for line in devs.splitlines()[1:]:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] == "device" and (":" in parts[0] or "._adb-tls-connect." in parts[0]):
@@ -212,13 +216,13 @@ class PhoneMirrorApp:
 
             # 2. Try mDNS auto-discovery (Android 11+ Wireless Debugging)
             self.set_status("Scanning Wi-Fi for phone (mDNS)...")
-            mdns = subprocess.run([ADB_EXE, "mdns", "services"], capture_output=True, text=True).stdout
+            mdns = subprocess.run([ADB_EXE, "mdns", "services"], capture_output=True, text=True, creationflags=NO_WINDOW).stdout
             for line in mdns.splitlines():
                 if "_adb-tls-connect._tcp" in line:
                     m = re.search(r"(\d+\.\d+\.\d+\.\d+:\d+)", line)
                     if m:
                         target = m.group(1)
-                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
+                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
                         if "connected" in (res.stdout + res.stderr).lower():
                             ip, port = target.split(":", 1)
                             self.root.after(0, lambda: (self.ip_var.set(ip), self.port_var.set(port)))
@@ -227,18 +231,29 @@ class PhoneMirrorApp:
                             self._start_scrcpy(target)
                             return
 
-            # 3. If USB is connected, switch it to wireless tcpip 5555 automatically
+            # 3. Try direct port 5555 on phone_ip if received from phone app
+            if phone_ip:
+                target = f"{phone_ip}:5555"
+                res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
+                if "connected" in (res.stdout + res.stderr).lower():
+                    self.root.after(0, lambda: self.port_var.set("5555"))
+                    self._save_config(phone_ip, "5555")
+                    self.set_status(f"Mirroring {target}...")
+                    self._start_scrcpy(target)
+                    return
+
+            # 4. If USB is connected, switch it to wireless tcpip 5555 automatically
             for line in devs.splitlines()[1:]:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] == "device" and ":" not in parts[0]:
                     self.set_status("USB found! Enabling wireless mode...")
-                    subprocess.run([ADB_EXE, "-s", parts[0], "tcpip", "5555"], capture_output=True, text=True)
-                    ip_out = subprocess.run([ADB_EXE, "-s", parts[0], "shell", "ip", "route"], capture_output=True, text=True).stdout
+                    subprocess.run([ADB_EXE, "-s", parts[0], "tcpip", "5555"], capture_output=True, text=True, creationflags=NO_WINDOW)
+                    ip_out = subprocess.run([ADB_EXE, "-s", parts[0], "shell", "ip", "route"], capture_output=True, text=True, creationflags=NO_WINDOW).stdout
                     m = re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", ip_out)
                     if m:
                         ip = m.group(1)
                         target = f"{ip}:5555"
-                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
+                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
                         if "connected" in (res.stdout + res.stderr).lower():
                             self.root.after(0, lambda: (self.ip_var.set(ip), self.port_var.set("5555")))
                             self._save_config(ip, "5555")
@@ -254,7 +269,7 @@ class PhoneMirrorApp:
                     if ip and port:
                         target = f"{ip}:{port}"
                         self.set_status(f"Trying last saved {target}...")
-                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
+                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
                         if "connected" in (res.stdout + res.stderr).lower():
                             self.set_status(f"Mirroring {target}...")
                             self._start_scrcpy(target)
@@ -286,7 +301,8 @@ class PhoneMirrorApp:
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
                     self.wfile.write(b'{"status":"connecting"}')
-                    app.root.after(0, app.launch_one_click_wireless)
+                    client_ip = self.client_address[0]
+                    app.root.after(0, lambda: app.launch_one_click_wireless(client_ip))
                 else:
                     self.send_response(404)
                     self.end_headers()
