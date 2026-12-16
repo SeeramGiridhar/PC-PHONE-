@@ -175,6 +175,47 @@ def scroll_mouse(delta: int) -> None:
     ctypes.windll.user32.mouse_event(0x0800, 0, 0, int(delta) * 120, 0)
 
 
+def send_unicode_text(text: str) -> bool:
+    if os.name != "nt" or not text:
+        return False
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", ctypes.c_ushort),
+            ("wScan", ctypes.c_ushort),
+            ("dwFlags", ctypes.c_ulong),
+            ("time", ctypes.c_ulong),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class INPUT_UNION(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("padding", ctypes.c_ubyte * 28)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_ulong), ("union", INPUT_UNION)]
+
+    KEYEVENTF_UNICODE = 0x0004
+    KEYEVENTF_KEYUP = 0x0002
+    INPUT_KEYBOARD = 1
+
+    inputs: list[INPUT] = []
+    for ch in text:
+        code = ord(ch)
+        if code > 0xFFFF:
+            continue
+        down = INPUT(type=INPUT_KEYBOARD)
+        down.union.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+        up = INPUT(type=INPUT_KEYBOARD)
+        up.union.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        inputs.extend([down, up])
+
+    if not inputs:
+        return False
+    arr = (INPUT * len(inputs))(*inputs)
+    ctypes.windll.user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+    return True
+
+
 def start_discovery_responder(
     port: int = DISCOVERY_PORT,
     http_port: int = HTTP_PORT,
@@ -286,6 +327,28 @@ def create_control_server(
                 })
                 return
 
+            if path == "/upload/status":
+                qs = parse_qs(parsed.query)
+                req_name = sanitize_filename(qs.get("filename", ["upload.bin"])[0])
+                try:
+                    total_size = int(qs.get("size", ["0"])[0])
+                except ValueError:
+                    total_size = 0
+                part_path = dl_dir / f"{req_name}.part"
+                meta_path = dl_dir / f"{req_name}.part.meta"
+                offset = 0
+                if total_size > 0 and part_path.exists() and meta_path.exists():
+                    try:
+                        meta = json.loads(meta_path.read_text())
+                        if int(meta.get("size", -1)) == total_size:
+                            cur = part_path.stat().st_size
+                            if 0 < cur <= total_size:
+                                offset = cur
+                    except Exception:
+                        offset = 0
+                self._send_json(200, {"offset": offset, "filename": req_name})
+                return
+
             if path.startswith("/files/"):
                 req_name = unquote(path[len("/files/"):])
                 files = shared_files_provider() if shared_files_provider else []
@@ -313,18 +376,34 @@ def create_control_server(
             if path == "/upload":
                 try:
                     length = int(self.headers.get("Content-Length", "0") or "0")
+                    offset = int(self.headers.get("X-Offset", "0") or "0")
+                    total_size = int(self.headers.get("X-Total-Size", str(length + offset)) or str(length + offset))
                 except ValueError:
-                    self._send_json(400, {"error": "Invalid Content-Length"})
+                    self._send_json(400, {"error": "Invalid Content-Length or offset"})
                     return
-                if length < 0:
-                    self._send_json(400, {"error": "Invalid Content-Length"})
+                if length < 0 or offset < 0 or total_size < 0:
+                    self._send_json(400, {"error": "Invalid Content-Length or offset"})
                     return
-                filename = self.headers.get("X-Filename", f"upload_{int(time.time())}.bin")
-                dest = unique_dest_path(dl_dir, filename)
-                tmp_dest = dest.with_suffix(dest.suffix + ".part")
+                safe_name = sanitize_filename(self.headers.get("X-Filename", f"upload_{int(time.time())}.bin"))
+                dl_dir.mkdir(parents=True, exist_ok=True)
+                part_path = dl_dir / f"{safe_name}.part"
+                meta_path = dl_dir / f"{safe_name}.part.meta"
+
+                if offset == 0:
+                    meta_path.write_text(json.dumps({"size": total_size}))
+                    mode = "wb"
+                else:
+                    if not part_path.exists() or part_path.stat().st_size < offset:
+                        self._send_json(409, {"error": "Resume offset mismatch"})
+                        return
+                    mode = "r+b"
+
                 remaining = length
                 try:
-                    with tmp_dest.open("wb") as fh:
+                    with part_path.open(mode) as fh:
+                        if offset > 0:
+                            fh.seek(offset)
+                            fh.truncate(offset)
                         while remaining > 0:
                             chunk = self.rfile.read(min(1048576, remaining))
                             if not chunk:
@@ -332,12 +411,19 @@ def create_control_server(
                             fh.write(chunk)
                             remaining -= len(chunk)
                     if remaining != 0:
-                        tmp_dest.unlink(missing_ok=True)
-                        self._send_json(400, {"error": "Incomplete upload"})
+                        self._send_json(400, {
+                            "error": "Incomplete upload",
+                            "received": part_path.stat().st_size if part_path.exists() else 0,
+                        })
                         return
-                    tmp_dest.replace(dest)
+                    current_size = part_path.stat().st_size
+                    if current_size < total_size:
+                        self._send_json(200, {"status": "partial", "offset": current_size})
+                        return
+                    dest = unique_dest_path(dl_dir, safe_name)
+                    part_path.replace(dest)
+                    meta_path.unlink(missing_ok=True)
                 except OSError:
-                    tmp_dest.unlink(missing_ok=True)
                     raise
                 on_notify(f"Received file: {dest.name}")
                 self._send_json(200, {"status": "saved", "filename": dest.name, "path": str(dest)})
@@ -388,14 +474,8 @@ def create_control_server(
                 if key and str(key) in VK_MAP:
                     send_vk(VK_MAP[str(key)])
                 elif text:
-                    on_set_clipboard(str(text))
-                    if os.name == "nt":
-                        # Ctrl+V paste for fast Unicode text entry
-                        user32 = ctypes.windll.user32
-                        user32.keybd_event(0x11, 0, 0, 0)  # Ctrl down
-                        user32.keybd_event(0x56, 0, 0, 0)  # V down
-                        user32.keybd_event(0x56, 0, 2, 0)  # V up
-                        user32.keybd_event(0x11, 0, 2, 0)  # Ctrl up
+                    if not send_unicode_text(str(text)):
+                        on_set_clipboard(str(text))
                 self._send_json(200, {"status": "ok"})
                 return
 

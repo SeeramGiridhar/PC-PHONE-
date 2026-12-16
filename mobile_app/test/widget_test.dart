@@ -24,7 +24,7 @@ void main() {
     // Switch to Share tab
     await tester.tap(find.text('Share'));
     await tester.pump();
-    expect(find.text('Send File to Laptop (Wi-Fi)'), findsOneWidget);
+    expect(find.text('Send File / Video (Resumable Wi-Fi)'), findsOneWidget);
     expect(find.text('Send Clipboard'), findsOneWidget);
     expect(find.text('Get Clipboard'), findsOneWidget);
 

@@ -30,7 +30,7 @@ class PhoneMirrorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Phone Mirror Pro")
-        self.root.geometry("460x810")
+        self.root.geometry("460x855")
         self.root.resizable(False, False)
         self.root.configure(bg="#0F172A")
 
@@ -158,6 +158,17 @@ class PhoneMirrorApp:
             activebackground="#475569", relief="flat", pady=7, cursor="hand2",
             command=self.send_file_to_phone
         ).pack(side="left", fill="x", expand=True)
+
+        # Phone Navigation Controls Row (works even if touch injection is blocked)
+        nav_row = tk.Frame(main, bg="#0F172A")
+        nav_row.pack(fill="x", pady=(0, 10))
+        for label, keycode in [("⬅ Back", "4"), ("🏠 Home", "3"), ("▢ Recents", "187"), ("💡 Wake", "224")]:
+            tk.Button(
+                nav_row, text=label,
+                font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#E2E8F0",
+                activebackground="#334155", relief="flat", pady=6, cursor="hand2",
+                command=lambda kc=keycode, lbl=label: self.send_phone_key(kc, lbl)
+            ).pack(side="left", fill="x", expand=True, padx=(0, 6 if keycode != "224" else 0))
 
         # Manual Wireless Debugging
         card = tk.Frame(main, bg="#1E293B", padx=12, pady=10)
@@ -529,6 +540,20 @@ class PhoneMirrorApp:
                     pass
 
             self.set_status("No phone found. Turn on Wireless Debugging or plug USB once.")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def send_phone_key(self, keycode: str, label: str) -> None:
+        def run() -> None:
+            args: list[str] = []
+            if self.active_serial:
+                args.extend(["-s", self.active_serial])
+            args.extend(["shell", "input", "keyevent", keycode])
+            res = self._run_adb(*args)
+            if res and res.returncode == 0:
+                self.set_status(f"Sent {label} to phone")
+            else:
+                self.set_status("Connect phone first to use Back/Home controls.")
 
         threading.Thread(target=run, daemon=True).start()
 

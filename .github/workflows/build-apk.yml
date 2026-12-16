@@ -57,7 +57,8 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             mkdir -p ~/.android
-            echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > ~/.android/debug.keystore
+            keytool -list -keystore ~/.android/debug.keystore -storepass android | grep -i SHA256 || true
             echo "Using persistent signing keystore from secret."
           else
             echo "Warning: ANDROID_KEYSTORE_BASE64 secret not set; falling back to ephemeral debug keystore."

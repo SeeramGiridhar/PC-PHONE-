@@ -56,6 +56,8 @@ class _MainShellState extends State<MainShell> {
   String _releaseDate = '';
   int _apkSizeBytes = 0;
   double? _downloadProgress;
+  double? _uploadProgress;
+  String _uploadStats = '';
   bool _checkingUpdate = false;
   bool _loading = false;
   bool _turnOffScreen = false;
@@ -68,8 +70,28 @@ class _MainShellState extends State<MainShell> {
   @override
   void initState() {
     super.initState();
+    _loadSavedIp();
     _autoDiscoverLaptop();
     _checkForUpdate();
+  }
+
+  Future<void> _loadSavedIp() async {
+    try {
+      final f = File('${Directory.systemTemp.path}/last_laptop_ip.txt');
+      if (await f.exists()) {
+        final saved = (await f.readAsString()).trim();
+        if (AppLogic.isValidHost(saved)) {
+          _ipController.text = saved;
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveLastIp(String ip) async {
+    try {
+      final f = File('${Directory.systemTemp.path}/last_laptop_ip.txt');
+      await f.writeAsString(ip.trim());
+    } catch (_) {}
   }
 
   @override
@@ -128,6 +150,7 @@ class _MainShellState extends State<MainShell> {
               final name = info['name'] as String? ?? 'Laptop';
               if (ip != null && ip.isNotEmpty) {
                 found = true;
+                _saveLastIp(ip);
                 _safeSetState(() {
                   _ipController.text = ip;
                   _laptopName = name;
@@ -160,6 +183,7 @@ class _MainShellState extends State<MainShell> {
             final info = jsonDecode(body) as Map<String, dynamic>;
             final name = info['name'] as String? ?? 'Laptop';
             found = true;
+            _saveLastIp(probeIp);
             _safeSetState(() {
               _ipController.text = probeIp;
               _laptopName = name;
@@ -362,23 +386,87 @@ class _MainShellState extends State<MainShell> {
     if (picked == null || picked.files.isEmpty || picked.files.single.path == null) return;
     final file = File(picked.files.single.path!);
     final name = picked.files.single.name;
-    final length = await file.length();
+    final totalSize = await file.length();
 
     _safeSetState(() {
       _loading = true;
-      _status = 'Sending $name (${(length / (1024 * 1024)).toStringAsFixed(1)} MB)...';
+      _uploadProgress = 0.0;
+      _uploadStats = 'Checking resume status for $name...';
+      _status = 'Preparing $name (${AppLogic.formatBytesMb(totalSize)})...';
     });
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
+      var offset = 0;
+      try {
+        final stRes = await _getJson(
+          '/upload/status?filename=${Uri.encodeComponent(name)}&size=$totalSize',
+        );
+        offset = (stRes?['offset'] as int?) ?? 0;
+      } catch (_) {}
+
+      if (offset >= totalSize && totalSize > 0) {
+        offset = 0;
+      }
+
+      final remaining = totalSize - offset;
+      _safeSetState(() {
+        _uploadProgress = totalSize > 0 ? offset / totalSize : 0.0;
+        _uploadStats = offset > 0
+            ? 'Resuming $name from ${AppLogic.formatBytesMb(offset)} / ${AppLogic.formatBytesMb(totalSize)}'
+            : 'Uploading $name (0.0 / ${AppLogic.formatBytesMb(totalSize)})';
+      });
+
       final req = await client.postUrl(Uri.parse('$_baseUrl/upload'));
       req.headers.set('X-Filename', Uri.encodeComponent(name));
-      req.headers.set('Content-Length', length.toString());
-      await req.addStream(file.openRead());
+      req.headers.set('X-Offset', offset.toString());
+      req.headers.set('X-Total-Size', totalSize.toString());
+      req.headers.set('Content-Length', remaining.toString());
+
+      var sentSinceResume = 0;
+      final sw = Stopwatch()..start();
+      var lastUiTick = 0;
+
+      await for (final chunk in file.openRead(offset)) {
+        req.add(chunk);
+        sentSinceResume += chunk.length;
+        final elapsedMs = sw.elapsedMilliseconds;
+        if (elapsedMs - lastUiTick >= 250) {
+          lastUiTick = elapsedMs;
+          await req.flush();
+          final totalSent = offset + sentSinceResume;
+          final mbPerSec = elapsedMs > 0 ? (sentSinceResume / (1024 * 1024)) / (elapsedMs / 1000) : 0.0;
+          final pct = totalSize > 0 ? ((totalSent / totalSize) * 100).toStringAsFixed(0) : '100';
+          _safeSetState(() {
+            _uploadProgress = totalSize > 0 ? (totalSent / totalSize).clamp(0.0, 1.0) : 1.0;
+            _uploadStats =
+                '${AppLogic.formatBytesMb(totalSent)} / ${AppLogic.formatBytesMb(totalSize)} ($pct%) • ${mbPerSec.toStringAsFixed(1)} MB/s';
+          });
+        }
+      }
+
       final res = await req.close();
-      _safeSetState(() => _status = res.statusCode == 200 ? 'Sent $name to laptop Downloads!' : 'Upload failed.');
+      final elapsedSec = sw.elapsedMilliseconds > 0 ? sw.elapsedMilliseconds / 1000 : 1.0;
+      final avgSpeed = (sentSinceResume / (1024 * 1024)) / elapsedSec;
+      if (res.statusCode == 200) {
+        _saveLastIp(_ipController.text);
+        _safeSetState(() {
+          _uploadProgress = 1.0;
+          _uploadStats =
+              'Completed $name (${AppLogic.formatBytesMb(totalSize)}) • Avg ${avgSpeed.toStringAsFixed(1)} MB/s';
+          _status = 'Sent $name to laptop Downloads!';
+        });
+      } else {
+        _safeSetState(() {
+          _uploadStats = 'Paused/Failed (HTTP ${res.statusCode}). Tap again to resume.';
+          _status = 'Upload interrupted. Tap Send File again to resume.';
+        });
+      }
     } catch (e) {
-      _safeSetState(() => _status = 'Upload error: $e');
+      _safeSetState(() {
+        _uploadStats = 'Paused ($e). Pick same file again to resume!';
+        _status = 'Upload paused: $e';
+      });
     } finally {
       client.close();
       _safeSetState(() => _loading = false);
@@ -633,7 +721,7 @@ class _MainShellState extends State<MainShell> {
         ElevatedButton.icon(
           onPressed: _loading ? null : _sendFileToLaptop,
           icon: const Icon(Icons.upload_file),
-          label: const Text('Send File to Laptop (Wi-Fi)', style: TextStyle(fontWeight: FontWeight.bold)),
+          label: const Text('Send File / Video (Resumable Wi-Fi)', style: TextStyle(fontWeight: FontWeight.bold)),
           style: ElevatedButton.styleFrom(
             backgroundColor: const Color(0xFF2563EB),
             foregroundColor: Colors.white,
@@ -641,6 +729,29 @@ class _MainShellState extends State<MainShell> {
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           ),
         ),
+        if (_uploadProgress != null || _uploadStats.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Card(
+            color: const Color(0xFF1E293B),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(_uploadStats, style: const TextStyle(fontSize: 12, color: Color(0xFF38BDF8))),
+                  if (_uploadProgress != null) ...[
+                    const SizedBox(height: 8),
+                    LinearProgressIndicator(
+                      value: _uploadProgress,
+                      backgroundColor: const Color(0xFF0F172A),
+                      color: const Color(0xFF10B981),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
         Row(
           children: [
@@ -746,6 +857,27 @@ class _MainShellState extends State<MainShell> {
                 },
                 child: const Text('Send'),
               ),
+              const SizedBox(width: 6),
+              IconButton(
+                tooltip: 'Backspace',
+                icon: const Icon(Icons.backspace_outlined),
+                onPressed: () async {
+                  if (!_hasValidIp()) return;
+                  try {
+                    await _postJson('/keyboard', {'key': 'backspace'});
+                  } catch (_) {}
+                },
+              ),
+              IconButton(
+                tooltip: 'Enter',
+                icon: const Icon(Icons.keyboard_return),
+                onPressed: () async {
+                  if (!_hasValidIp()) return;
+                  try {
+                    await _postJson('/keyboard', {'key': 'enter'});
+                  } catch (_) {}
+                },
+              ),
             ],
           ),
           const SizedBox(height: 10),
@@ -781,12 +913,23 @@ class _MainShellState extends State<MainShell> {
                   child: const Text('Left Click'),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 6),
               Expanded(
                 child: OutlinedButton(
                   onPressed: () => _fireMouse({'click': 'right'}),
                   child: const Text('Right Click'),
                 ),
+              ),
+              const SizedBox(width: 6),
+              IconButton(
+                tooltip: 'Scroll Up',
+                icon: const Icon(Icons.arrow_upward),
+                onPressed: () => _fireMouse({'scroll': 3}),
+              ),
+              IconButton(
+                tooltip: 'Scroll Down',
+                icon: const Icon(Icons.arrow_downward),
+                onPressed: () => _fireMouse({'scroll': -3}),
               ),
             ],
           ),

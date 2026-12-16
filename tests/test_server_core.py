@@ -208,7 +208,50 @@ class TestServerCore(unittest.TestCase):
                 raw_sock.close()
                 self.assertIn("400", resp)
                 self.assertFalse((dl_dir / "partial.bin").exists())
-                self.assertFalse((dl_dir / "partial.bin.part").exists())
+                self.assertTrue((dl_dir / "partial.bin.part").exists())
+
+                # 11. Resumable upload: query /upload/status and resume remaining bytes
+                with urllib.request.urlopen(f"{base}/upload/status?filename=partial.bin&size=12") as r:
+                    st = json.loads(r.read().decode())
+                    self.assertEqual(st["offset"], 0)  # size mismatch (was 100) -> 0
+
+                with urllib.request.urlopen(f"{base}/upload/status?filename=partial.bin&size=100") as r:
+                    st = json.loads(r.read().decode())
+                    self.assertEqual(st["offset"], 5)
+
+                # Fresh 12-byte resumable upload in two chunks (5 bytes + 7 bytes)
+                req1 = urllib.request.Request(
+                    f"{base}/upload",
+                    data=b"hello",
+                    headers={
+                        "X-Filename": "video.mp4",
+                        "X-Offset": "0",
+                        "X-Total-Size": "12",
+                        "Content-Length": "5",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req1) as r:
+                    self.assertEqual(json.loads(r.read().decode())["offset"], 5)
+
+                with urllib.request.urlopen(f"{base}/upload/status?filename=video.mp4&size=12") as r:
+                    self.assertEqual(json.loads(r.read().decode())["offset"], 5)
+
+                req2 = urllib.request.Request(
+                    f"{base}/upload",
+                    data=b"-world!",
+                    headers={
+                        "X-Filename": "video.mp4",
+                        "X-Offset": "5",
+                        "X-Total-Size": "12",
+                        "Content-Length": "7",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2) as r:
+                    res2 = json.loads(r.read().decode())
+                    self.assertEqual(res2["status"], "saved")
+                self.assertEqual((dl_dir / "video.mp4").read_bytes(), b"hello-world!")
             finally:
                 server.shutdown()
                 server.server_close()
