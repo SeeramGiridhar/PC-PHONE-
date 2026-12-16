@@ -61,7 +61,7 @@ jobs:
             exit 1
           fi
           printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > android/app/release.keystore
-          keytool -list -keystore android/app/release.keystore -storepass android | grep -i SHA256
+          keytool -list -v -keystore android/app/release.keystore -storepass android | grep -i "SHA256:" || true
           python3 -c '
           from pathlib import Path
           kts = Path("android/app/build.gradle.kts")
@@ -92,7 +92,7 @@ jobs:
             cat build.log
             exit 1
           fi
-          EXPECTED=$(keytool -list -keystore android/app/release.keystore -storepass android | grep -i "SHA256:" | awk "{print \$2}")
+          EXPECTED=$(keytool -list -v -keystore android/app/release.keystore -storepass android | grep -i "SHA256:" | head -n1 | awk "{print \$2}")
           ACTUAL=$(keytool -printcert -jarfile build/app/outputs/flutter-apk/app-release.apk | grep -i "SHA256:" | head -n1 | awk "{print \$2}")
           echo "Expected SHA256: $EXPECTED"
           echo "Actual APK SHA256: $ACTUAL"
