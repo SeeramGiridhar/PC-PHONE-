@@ -51,18 +51,38 @@ jobs:
         working-directory: mobile_app
         run: flutter test
 
-      - name: Restore persistent signing keystore (if configured)
+      - name: Configure persistent release signing keystore
+        working-directory: mobile_app
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            mkdir -p ~/.android
-            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > ~/.android/debug.keystore
-            keytool -list -keystore ~/.android/debug.keystore -storepass android | grep -i SHA256 || true
-            echo "Using persistent signing keystore from secret."
-          else
-            echo "Warning: ANDROID_KEYSTORE_BASE64 secret not set; falling back to ephemeral debug keystore."
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 repository secret is empty or not accessible!"
+            exit 1
           fi
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > android/app/release.keystore
+          keytool -list -keystore android/app/release.keystore -storepass android | grep -i SHA256
+          python3 -c '
+          from pathlib import Path
+          kts = Path("android/app/build.gradle.kts")
+          grv = Path("android/app/build.gradle")
+          if kts.exists():
+              s = kts.read_text()
+              cfg = """    signingConfigs {\n        create("release") {\n            storeFile = file("release.keystore")\n            storePassword = "android"\n            keyAlias = "androiddebugkey"\n            keyPassword = "android"\n        }\n    }\n    buildTypes {"""
+              s = s.replace("    buildTypes {", cfg, 1)
+              s = s.replace("signingConfigs.getByName(\"debug\")", "signingConfigs.getByName(\"release\")")
+              kts.write_text(s)
+              print("Configured release signing in build.gradle.kts")
+          elif grv.exists():
+              s = grv.read_text()
+              cfg = """    signingConfigs {\n        release {\n            storeFile file("release.keystore")\n            storePassword "android"\n            keyAlias "androiddebugkey"\n            keyPassword "android"\n        }\n    }\n    buildTypes {"""
+              s = s.replace("    buildTypes {", cfg, 1)
+              s = s.replace("signingConfigs.debug", "signingConfigs.release")
+              grv.write_text(s)
+              print("Configured release signing in build.gradle")
+          else:
+              raise RuntimeError("No build.gradle(.kts) found")
+          '
 
       - name: Build release APK
         working-directory: mobile_app
@@ -70,6 +90,14 @@ jobs:
           if ! flutter build apk --release --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }} > build.log 2>&1; then
             tail -n 35 build.log | while IFS= read -r line; do echo "::error::$line"; done
             cat build.log
+            exit 1
+          fi
+          EXPECTED=$(keytool -list -keystore android/app/release.keystore -storepass android | grep -i "SHA256:" | awk "{print \$2}")
+          ACTUAL=$(keytool -printcert -jarfile build/app/outputs/flutter-apk/app-release.apk | grep -i "SHA256:" | head -n1 | awk "{print \$2}")
+          echo "Expected SHA256: $EXPECTED"
+          echo "Actual APK SHA256: $ACTUAL"
+          if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::APK signature mismatch! Expected=$EXPECTED Actual=$ACTUAL"
             exit 1
           fi
 
