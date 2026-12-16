@@ -45,35 +45,56 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> {
   final TextEditingController _ipController = TextEditingController(text: '192.168.137.1');
-  final TextEditingController _kbController = TextEditingController();
 
   int _tabIndex = 0;
   String _status = 'Searching for laptop on Wi-Fi...';
   String _laptopName = '';
-  String _updateStatus = 'Tap "Check for Updates" to see the latest version.';
+  String _updateStatus = 'Tap "Check & Update Now" to see the latest version.';
   String _latestTag = '';
   String _releaseNotes = '';
   String _releaseDate = '';
   int _apkSizeBytes = 0;
+  bool _updateBannerVisible = false;
   double? _downloadProgress;
-  double? _uploadProgress;
-  String _uploadStats = '';
+  double? _transferProgress;
+  String _transferStats = '';
   bool _checkingUpdate = false;
   bool _loading = false;
+  bool _transferActive = false;
+  bool _cancelRequested = false;
   bool _turnOffScreen = false;
   bool _audio = true;
   String _quality = '720p';
   List<Map<String, dynamic>> _laptopFiles = [];
-
-  DateTime _lastMouseSent = DateTime.fromMillisecondsSinceEpoch(0);
+  List<Map<String, dynamic>> _transferHistory = [];
 
   @override
   void initState() {
     super.initState();
     _loadSavedIp();
     _autoDiscoverLaptop();
-    _checkForUpdate();
+    _checkForUpdate(autoDownload: false);
   }
+
+  @override
+  void dispose() {
+    _ipController.dispose();
+    super.dispose();
+  }
+
+  void _safeSetState(VoidCallback fn) {
+    if (mounted) setState(fn);
+  }
+
+  bool _hasValidIp() {
+    if (!AppLogic.isValidHost(_ipController.text)) {
+      _safeSetState(() => _status = 'Please enter a valid laptop IP or tap Auto-Find.');
+      return false;
+    }
+    return true;
+  }
+
+  String get _baseUrl => AppLogic.buildBaseUrl(_ipController.text, port: httpPort);
 
   Future<void> _loadSavedIp() async {
     try {
@@ -93,27 +114,6 @@ class _MainShellState extends State<MainShell> {
       await f.writeAsString(ip.trim());
     } catch (_) {}
   }
-
-  @override
-  void dispose() {
-    _ipController.dispose();
-    _kbController.dispose();
-    super.dispose();
-  }
-
-  void _safeSetState(VoidCallback fn) {
-    if (mounted) setState(fn);
-  }
-
-  bool _hasValidIp() {
-    if (!AppLogic.isValidHost(_ipController.text)) {
-      _safeSetState(() => _status = 'Please enter a valid laptop IP or tap Auto-Find.');
-      return false;
-    }
-    return true;
-  }
-
-  String get _baseUrl => AppLogic.buildBaseUrl(_ipController.text, port: httpPort);
 
   Future<void> _autoDiscoverLaptop() async {
     _safeSetState(() => _status = 'Scanning Wi-Fi for laptop...');
@@ -171,7 +171,6 @@ class _MainShellState extends State<MainShell> {
     }
 
     if (!found) {
-      // Fallback probe for Windows Mobile Hotspot gateway (192.168.137.1)
       final currentIp = _ipController.text.trim();
       for (final probeIp in {if (currentIp.isNotEmpty) currentIp, '192.168.137.1'}) {
         try {
@@ -201,13 +200,11 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<void> _checkForUpdate({bool manual = false}) async {
-    if (mounted) {
-      setState(() {
-        _checkingUpdate = true;
-        if (manual) _updateStatus = 'Checking GitHub Releases...';
-      });
-    }
+  Future<void> _checkForUpdate({bool autoDownload = true}) async {
+    _safeSetState(() {
+      _checkingUpdate = true;
+      if (autoDownload) _updateStatus = 'Checking GitHub Releases...';
+    });
     try {
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
       final req = await client.getUrl(
@@ -216,9 +213,10 @@ class _MainShellState extends State<MainShell> {
       req.headers.set('User-Agent', 'PhoneMirrorRemote');
       final res = await req.close();
       if (res.statusCode != 200) {
-        if (mounted && manual) {
-          setState(() => _updateStatus = 'No releases found yet (HTTP ${res.statusCode}).');
+        if (autoDownload) {
+          _safeSetState(() => _updateStatus = 'No releases found yet (HTTP ${res.statusCode}).');
         }
+        client.close();
         return;
       }
 
@@ -234,14 +232,22 @@ class _MainShellState extends State<MainShell> {
           );
       final apkSize = (apkAsset['size'] as int?) ?? 0;
 
+      final hasUpdate = AppLogic.isNewerRelease(tag, currentBuild);
       _safeSetState(() {
         _latestTag = tag;
         _releaseNotes = notes;
         _releaseDate = pubDate;
         _apkSizeBytes = apkSize;
+        _updateBannerVisible = hasUpdate;
       });
 
-      if (AppLogic.isNewerRelease(tag, currentBuild)) {
+      if (hasUpdate && !autoDownload) {
+        _safeSetState(() => _updateStatus = 'Update $tag available! Tap "Check & Update Now" to install.');
+        client.close();
+        return;
+      }
+
+      if (hasUpdate && autoDownload) {
         final downloadUrl = apkAsset['browser_download_url'] as String?;
         if (downloadUrl != null && mounted) {
           _safeSetState(() {
@@ -294,11 +300,11 @@ class _MainShellState extends State<MainShell> {
       }
       client.close();
     } catch (e) {
-      if (mounted && manual) {
-        setState(() => _updateStatus = 'Update check failed: $e');
+      if (autoDownload) {
+        _safeSetState(() => _updateStatus = 'Update check failed: $e');
       }
     } finally {
-      if (mounted) setState(() => _checkingUpdate = false);
+      _safeSetState(() => _checkingUpdate = false);
     }
   }
 
@@ -342,6 +348,7 @@ class _MainShellState extends State<MainShell> {
         quality: _quality,
       );
       final res = await _getJson(path);
+      if (res != null) _saveLastIp(_ipController.text);
       _safeSetState(() => _status = res != null ? 'Mirroring started on laptop!' : 'Laptop did not respond.');
     } catch (e) {
       _safeSetState(() => _status = 'Connection failed: $e');
@@ -369,13 +376,35 @@ class _MainShellState extends State<MainShell> {
       final uri = Uri.tryParse(scanned);
       if (uri != null && uri.host.isNotEmpty) {
         _ipController.text = uri.host;
+        _saveLastIp(uri.host);
       }
       await _connectMirror();
     }
   }
 
+  void _addHistoryEntry({
+    required String direction,
+    required String name,
+    required int sizeBytes,
+    required double speedMbps,
+    required String statusText,
+  }) {
+    _safeSetState(() {
+      _transferHistory.insert(0, {
+        'direction': direction,
+        'name': name,
+        'size': sizeBytes,
+        'speed_mbps': speedMbps,
+        'status': statusText,
+      });
+      if (_transferHistory.length > 20) {
+        _transferHistory = _transferHistory.sublist(0, 20);
+      }
+    });
+  }
+
   Future<void> _sendFileToLaptop() async {
-    if (!_hasValidIp()) return;
+    if (!_hasValidIp() || _transferActive) return;
     FilePickerResult? picked;
     try {
       picked = await FilePicker.platform.pickFiles();
@@ -388,14 +417,18 @@ class _MainShellState extends State<MainShell> {
     final name = picked.files.single.name;
     final totalSize = await file.length();
 
+    _cancelRequested = false;
     _safeSetState(() {
-      _loading = true;
-      _uploadProgress = 0.0;
-      _uploadStats = 'Checking resume status for $name...';
+      _transferActive = true;
+      _transferProgress = 0.0;
+      _transferStats = 'Checking resume status for $name...';
       _status = 'Preparing $name (${AppLogic.formatBytesMb(totalSize)})...';
     });
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    var sentSinceResume = 0;
+    final sw = Stopwatch()..start();
+
     try {
       var offset = 0;
       try {
@@ -411,8 +444,8 @@ class _MainShellState extends State<MainShell> {
 
       final remaining = totalSize - offset;
       _safeSetState(() {
-        _uploadProgress = totalSize > 0 ? offset / totalSize : 0.0;
-        _uploadStats = offset > 0
+        _transferProgress = totalSize > 0 ? offset / totalSize : 0.0;
+        _transferStats = offset > 0
             ? 'Resuming $name from ${AppLogic.formatBytesMb(offset)} / ${AppLogic.formatBytesMb(totalSize)}'
             : 'Uploading $name (0.0 / ${AppLogic.formatBytesMb(totalSize)})';
       });
@@ -423,11 +456,23 @@ class _MainShellState extends State<MainShell> {
       req.headers.set('X-Total-Size', totalSize.toString());
       req.headers.set('Content-Length', remaining.toString());
 
-      var sentSinceResume = 0;
-      final sw = Stopwatch()..start();
       var lastUiTick = 0;
-
       await for (final chunk in file.openRead(offset)) {
+        if (_cancelRequested) {
+          client.close(force: true);
+          _safeSetState(() {
+            _transferStats = 'Paused at ${AppLogic.formatBytesMb(offset + sentSinceResume)}. Tap Send again to resume.';
+            _status = 'Upload paused.';
+          });
+          _addHistoryEntry(
+            direction: '↑',
+            name: name,
+            sizeBytes: totalSize,
+            speedMbps: 0.0,
+            statusText: 'Paused',
+          );
+          return;
+        }
         req.add(chunk);
         sentSinceResume += chunk.length;
         final elapsedMs = sw.elapsedMilliseconds;
@@ -438,38 +483,61 @@ class _MainShellState extends State<MainShell> {
           final mbPerSec = elapsedMs > 0 ? (sentSinceResume / (1024 * 1024)) / (elapsedMs / 1000) : 0.0;
           final pct = totalSize > 0 ? ((totalSent / totalSize) * 100).toStringAsFixed(0) : '100';
           _safeSetState(() {
-            _uploadProgress = totalSize > 0 ? (totalSent / totalSize).clamp(0.0, 1.0) : 1.0;
-            _uploadStats =
-                '${AppLogic.formatBytesMb(totalSent)} / ${AppLogic.formatBytesMb(totalSize)} ($pct%) • ${mbPerSec.toStringAsFixed(1)} MB/s';
+            _transferProgress = totalSize > 0 ? (totalSent / totalSize).clamp(0.0, 1.0) : 1.0;
+            _transferStats =
+                '↑ ${AppLogic.formatBytesMb(totalSent)} / ${AppLogic.formatBytesMb(totalSize)} ($pct%) • ${mbPerSec.toStringAsFixed(1)} MB/s';
           });
         }
       }
 
       final res = await req.close();
+      final body = await res.transform(utf8.decoder).join();
       final elapsedSec = sw.elapsedMilliseconds > 0 ? sw.elapsedMilliseconds / 1000 : 1.0;
       final avgSpeed = (sentSinceResume / (1024 * 1024)) / elapsedSec;
+
       if (res.statusCode == 200) {
         _saveLastIp(_ipController.text);
+        var verifiedText = 'Saved';
+        try {
+          final respData = jsonDecode(body) as Map<String, dynamic>;
+          final remoteHash = (respData['sha256'] as String?) ?? '';
+          final localHash = await AppLogic.sha256File(file);
+          if (remoteHash.isNotEmpty && (localHash.isEmpty || localHash == remoteHash)) {
+            verifiedText = 'Verified ✔';
+          } else if (remoteHash.isNotEmpty && localHash != remoteHash) {
+            verifiedText = 'Hash mismatch';
+          }
+        } catch (_) {}
+
         _safeSetState(() {
-          _uploadProgress = 1.0;
-          _uploadStats =
-              'Completed $name (${AppLogic.formatBytesMb(totalSize)}) • Avg ${avgSpeed.toStringAsFixed(1)} MB/s';
-          _status = 'Sent $name to laptop Downloads!';
+          _transferProgress = 1.0;
+          _transferStats =
+              '↑ $name (${AppLogic.formatBytesMb(totalSize)}) • ${avgSpeed.toStringAsFixed(1)} MB/s • $verifiedText';
+          _status = 'Sent $name ($verifiedText)!';
         });
+        _addHistoryEntry(
+          direction: '↑',
+          name: name,
+          sizeBytes: totalSize,
+          speedMbps: double.parse(avgSpeed.toStringAsFixed(1)),
+          statusText: verifiedText,
+        );
       } else {
         _safeSetState(() {
-          _uploadStats = 'Paused/Failed (HTTP ${res.statusCode}). Tap again to resume.';
-          _status = 'Upload interrupted. Tap Send File again to resume.';
+          _transferStats = 'Paused/Failed (HTTP ${res.statusCode}). Tap Send again to resume.';
+          _status = 'Upload interrupted. Tap Send again to resume.';
         });
       }
     } catch (e) {
-      _safeSetState(() {
-        _uploadStats = 'Paused ($e). Pick same file again to resume!';
-        _status = 'Upload paused: $e';
-      });
+      if (!_cancelRequested) {
+        _safeSetState(() {
+          _transferStats = 'Paused ($e). Pick same file again to resume!';
+          _status = 'Upload paused: $e';
+        });
+      }
     } finally {
       client.close();
-      _safeSetState(() => _loading = false);
+      _safeSetState(() => _transferActive = false);
     }
   }
 
@@ -487,26 +555,129 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<void> _downloadLaptopFile(String name) async {
-    if (!_hasValidIp()) return;
+  Future<void> _downloadLaptopFile(Map<String, dynamic> fileMeta) async {
+    if (!_hasValidIp() || _transferActive) return;
+    final name = (fileMeta['name'] as String?) ?? '';
+    final totalSize = (fileMeta['size'] as int?) ?? 0;
+    final expectedHash = (fileMeta['sha256'] as String?) ?? '';
     final safeName = AppLogic.sanitizeLocalFilename(name);
-    _safeSetState(() => _status = 'Downloading $safeName...');
+
+    _cancelRequested = false;
+    _safeSetState(() {
+      _transferActive = true;
+      _transferProgress = 0.0;
+      _transferStats = 'Preparing download for $safeName...';
+      _status = 'Downloading $safeName...';
+    });
+
+    final partFile = File('${Directory.systemTemp.path}/$safeName.part');
+    final finalFile = File('${Directory.systemTemp.path}/$safeName');
+    var existingOffset = 0;
+    if (await partFile.exists()) {
+      final len = await partFile.length();
+      if (len > 0 && (totalSize == 0 || len < totalSize)) {
+        existingOffset = len;
+      } else {
+        await partFile.delete();
+      }
+    }
+
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    final sw = Stopwatch()..start();
+    var receivedNow = 0;
+
     try {
       final req = await client.getUrl(Uri.parse('$_baseUrl/files/${Uri.encodeComponent(name)}'));
+      if (existingOffset > 0) {
+        req.headers.set('Range', 'bytes=$existingOffset-');
+      }
       final res = await req.close();
-      if (res.statusCode != 200) {
-        _safeSetState(() => _status = 'Download failed (HTTP ${res.statusCode}).');
+      if (res.statusCode != 200 && res.statusCode != 206) {
+        _safeSetState(() {
+          _transferStats = 'Download failed (HTTP ${res.statusCode}).';
+          _status = 'Download failed (HTTP ${res.statusCode}).';
+        });
         return;
       }
-      final outFile = File('${Directory.systemTemp.path}/$safeName');
-      await res.pipe(outFile.openWrite());
-      _safeSetState(() => _status = 'Downloaded $safeName! Opening...');
-      await OpenFilex.open(outFile.path);
+
+      final resumeActive = res.statusCode == 206 && existingOffset > 0;
+      if (!resumeActive) {
+        existingOffset = 0;
+      }
+      final sink = partFile.openWrite(mode: resumeActive ? FileMode.append : FileMode.write);
+      var lastUiTick = 0;
+
+      await for (final chunk in res) {
+        if (_cancelRequested) {
+          await sink.flush();
+          await sink.close();
+          client.close(force: true);
+          final savedSoFar = existingOffset + receivedNow;
+          _safeSetState(() {
+            _transferStats = 'Paused at ${AppLogic.formatBytesMb(savedSoFar)}. Tap Download to resume.';
+            _status = 'Download paused.';
+          });
+          return;
+        }
+        sink.add(chunk);
+        receivedNow += chunk.length;
+        final elapsedMs = sw.elapsedMilliseconds;
+        if (elapsedMs - lastUiTick >= 250) {
+          lastUiTick = elapsedMs;
+          final totalGot = existingOffset + receivedNow;
+          final mbPerSec = elapsedMs > 0 ? (receivedNow / (1024 * 1024)) / (elapsedMs / 1000) : 0.0;
+          final pct = totalSize > 0 ? ((totalGot / totalSize) * 100).toStringAsFixed(0) : '100';
+          _safeSetState(() {
+            _transferProgress = totalSize > 0 ? (totalGot / totalSize).clamp(0.0, 1.0) : null;
+            _transferStats =
+                '↓ ${AppLogic.formatBytesMb(totalGot)} / ${AppLogic.formatBytesMb(totalSize)} ($pct%) • ${mbPerSec.toStringAsFixed(1)} MB/s';
+          });
+        }
+      }
+      await sink.flush();
+      await sink.close();
+
+      if (await finalFile.exists()) {
+        await finalFile.delete();
+      }
+      await partFile.rename(finalFile.path);
+
+      final elapsedSec = sw.elapsedMilliseconds > 0 ? sw.elapsedMilliseconds / 1000 : 1.0;
+      final avgSpeed = (receivedNow / (1024 * 1024)) / elapsedSec;
+      var verifiedText = 'Saved';
+      if (expectedHash.isNotEmpty) {
+        final actualHash = await AppLogic.sha256File(finalFile);
+        if (actualHash.isEmpty || actualHash == expectedHash) {
+          verifiedText = 'Verified ✔';
+        } else {
+          verifiedText = 'Hash mismatch';
+        }
+      }
+
+      _safeSetState(() {
+        _transferProgress = 1.0;
+        _transferStats =
+            '↓ $safeName (${AppLogic.formatBytesMb(totalSize)}) • ${avgSpeed.toStringAsFixed(1)} MB/s • $verifiedText';
+        _status = 'Downloaded $safeName ($verifiedText)! Opening...';
+      });
+      _addHistoryEntry(
+        direction: '↓',
+        name: safeName,
+        sizeBytes: totalSize,
+        speedMbps: double.parse(avgSpeed.toStringAsFixed(1)),
+        statusText: verifiedText,
+      );
+      await OpenFilex.open(finalFile.path);
     } catch (e) {
-      _safeSetState(() => _status = 'Download error: $e');
+      if (!_cancelRequested) {
+        _safeSetState(() {
+          _transferStats = 'Download paused ($e). Tap Download again to resume.';
+          _status = 'Download error: $e';
+        });
+      }
     } finally {
       client.close();
+      _safeSetState(() => _transferActive = false);
     }
   }
 
@@ -542,27 +713,6 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<void> _sendMedia(String action) async {
-    if (!_hasValidIp()) return;
-    try {
-      await _postJson('/media', {'action': action});
-    } catch (_) {}
-  }
-
-  Future<void> _fireMouse(Map<String, dynamic> body) async {
-    if (!AppLogic.isValidHost(_ipController.text)) return;
-    try {
-      await _postJson('/mouse', body);
-    } catch (_) {}
-  }
-
-  void _sendMouseMove(Offset delta) {
-    final now = DateTime.now();
-    if (now.difference(_lastMouseSent).inMilliseconds < 25) return;
-    _lastMouseSent = now;
-    _fireMouse(AppLogic.scaleMouseDelta(delta.dx, delta.dy));
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -585,6 +735,37 @@ class _MainShellState extends State<MainShell> {
       ),
       body: Column(
         children: [
+          if (_updateBannerVisible)
+            InkWell(
+              onTap: () => _safeSetState(() => _tabIndex = 2),
+              child: Container(
+                width: double.infinity,
+                margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF065F46),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.system_update, size: 18, color: Colors.white),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Update $_latestTag available • Tap to view & install',
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.white),
+                      ),
+                    ),
+                    IconButton(
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      icon: const Icon(Icons.close, size: 16, color: Colors.white70),
+                      onPressed: () => _safeSetState(() => _updateBannerVisible = false),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           Container(
             width: double.infinity,
             margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
@@ -601,7 +782,6 @@ class _MainShellState extends State<MainShell> {
               children: [
                 _buildConnectTab(),
                 _buildShareTab(),
-                _buildRemoteTab(),
                 _buildUpdatesTab(),
               ],
             ),
@@ -618,7 +798,6 @@ class _MainShellState extends State<MainShell> {
         items: const [
           BottomNavigationBarItem(icon: Icon(Icons.cast_connected), label: 'Mirror'),
           BottomNavigationBarItem(icon: Icon(Icons.swap_horiz), label: 'Share'),
-          BottomNavigationBarItem(icon: Icon(Icons.touch_app), label: 'Remote'),
           BottomNavigationBarItem(icon: Icon(Icons.system_update), label: 'Updates'),
         ],
       ),
@@ -653,8 +832,8 @@ class _MainShellState extends State<MainShell> {
                 onChanged: (v) => setState(() => _turnOffScreen = v),
               ),
               SwitchListTile(
-                title: const Text('Forward phone audio'),
-                subtitle: const Text('Play phone audio on laptop', style: TextStyle(fontSize: 12)),
+                title: const Text('Clean audio to laptop'),
+                subtitle: const Text('Plays phone audio only on laptop', style: TextStyle(fontSize: 12)),
                 value: _audio,
                 onChanged: (v) => setState(() => _audio = v),
               ),
@@ -718,18 +897,38 @@ class _MainShellState extends State<MainShell> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        ElevatedButton.icon(
-          onPressed: _loading ? null : _sendFileToLaptop,
-          icon: const Icon(Icons.upload_file),
-          label: const Text('Send File / Video (Resumable Wi-Fi)', style: TextStyle(fontWeight: FontWeight.bold)),
-          style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF2563EB),
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(vertical: 15),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-          ),
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _transferActive ? null : _sendFileToLaptop,
+                icon: const Icon(Icons.upload_file),
+                label: const Text('Send File / Video (Resumable)', style: TextStyle(fontWeight: FontWeight.bold)),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF2563EB),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 15),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+              ),
+            ),
+            if (_transferActive) ...[
+              const SizedBox(width: 8),
+              ElevatedButton.icon(
+                onPressed: () => _cancelRequested = true,
+                icon: const Icon(Icons.pause),
+                label: const Text('Pause'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFF59E0B),
+                  foregroundColor: Colors.black,
+                  padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+              ),
+            ],
+          ],
         ),
-        if (_uploadProgress != null || _uploadStats.isNotEmpty) ...[
+        if (_transferProgress != null || _transferStats.isNotEmpty) ...[
           const SizedBox(height: 10),
           Card(
             color: const Color(0xFF1E293B),
@@ -738,11 +937,11 @@ class _MainShellState extends State<MainShell> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(_uploadStats, style: const TextStyle(fontSize: 12, color: Color(0xFF38BDF8))),
-                  if (_uploadProgress != null) ...[
+                  Text(_transferStats, style: const TextStyle(fontSize: 12, color: Color(0xFF38BDF8))),
+                  if (_transferProgress != null) ...[
                     const SizedBox(height: 8),
                     LinearProgressIndicator(
-                      value: _uploadProgress,
+                      value: _transferProgress,
                       backgroundColor: const Color(0xFF0F172A),
                       color: const Color(0xFF10B981),
                     ),
@@ -752,7 +951,7 @@ class _MainShellState extends State<MainShell> {
             ),
           ),
         ],
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         Row(
           children: [
             Expanded(
@@ -798,143 +997,34 @@ class _MainShellState extends State<MainShell> {
               color: const Color(0xFF1E293B),
               child: ListTile(
                 title: Text(f['name'] as String? ?? ''),
-                subtitle: Text('${((f['size'] as int? ?? 0) / 1024).toStringAsFixed(1)} KB'),
+                subtitle: Text(AppLogic.formatBytesMb((f['size'] as int?) ?? 0)),
                 trailing: IconButton(
                   icon: const Icon(Icons.download, color: Color(0xFF10B981)),
-                  onPressed: () => _downloadLaptopFile(f['name'] as String),
+                  onPressed: _transferActive ? null : () => _downloadLaptopFile(f),
                 ),
               ),
             )),
-      ],
-    );
-  }
-
-  Widget _buildRemoteTab() {
-    return Padding(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        children: [
-          // Media Controls
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              IconButton(icon: const Icon(Icons.skip_previous), onPressed: () => _sendMedia('prev')),
-              IconButton(icon: const Icon(Icons.play_arrow, size: 32, color: Color(0xFF10B981)), onPressed: () => _sendMedia('play_pause')),
-              IconButton(icon: const Icon(Icons.skip_next), onPressed: () => _sendMedia('next')),
-              IconButton(icon: const Icon(Icons.volume_down), onPressed: () => _sendMedia('vol_down')),
-              IconButton(icon: const Icon(Icons.volume_off), onPressed: () => _sendMedia('mute')),
-              IconButton(icon: const Icon(Icons.volume_up), onPressed: () => _sendMedia('vol_up')),
-            ],
-          ),
-          const SizedBox(height: 8),
-          // Keyboard Input
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _kbController,
-                  decoration: InputDecoration(
-                    hintText: 'Type text to send to laptop...',
-                    filled: true,
-                    fillColor: const Color(0xFF1E293B),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide.none),
+        if (_transferHistory.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          const Text('Recent Transfers', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          ..._transferHistory.map((h) => Card(
+                color: const Color(0xFF1E293B),
+                child: ListTile(
+                  dense: true,
+                  leading: Text(
+                    h['direction'] as String? ?? '•',
+                    style: const TextStyle(fontSize: 18, color: Color(0xFF38BDF8)),
+                  ),
+                  title: Text(h['name'] as String? ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                    '${AppLogic.formatBytesMb((h['size'] as int?) ?? 0)} • ${h['speed_mbps']} MB/s • ${h['status']}',
+                    style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              ElevatedButton(
-                onPressed: () async {
-                  final txt = _kbController.text;
-                  if (txt.isEmpty || !_hasValidIp()) return;
-                  try {
-                    await _postJson('/keyboard', {'text': txt});
-                    _kbController.clear();
-                    _safeSetState(() => _status = 'Text sent to laptop!');
-                  } catch (e) {
-                    _safeSetState(() => _status = 'Keyboard send failed: $e');
-                  }
-                },
-                child: const Text('Send'),
-              ),
-              const SizedBox(width: 6),
-              IconButton(
-                tooltip: 'Backspace',
-                icon: const Icon(Icons.backspace_outlined),
-                onPressed: () async {
-                  if (!_hasValidIp()) return;
-                  try {
-                    await _postJson('/keyboard', {'key': 'backspace'});
-                  } catch (_) {}
-                },
-              ),
-              IconButton(
-                tooltip: 'Enter',
-                icon: const Icon(Icons.keyboard_return),
-                onPressed: () async {
-                  if (!_hasValidIp()) return;
-                  try {
-                    await _postJson('/keyboard', {'key': 'enter'});
-                  } catch (_) {}
-                },
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          // Wireless Touchpad
-          Expanded(
-            child: GestureDetector(
-              onPanUpdate: (d) => _sendMouseMove(d.delta),
-              onTap: () => _fireMouse({'click': 'left'}),
-              onDoubleTap: () => _fireMouse({'click': 'right'}),
-              child: Container(
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1E293B),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: const Color(0xFF334155)),
-                ),
-                child: const Center(
-                  child: Text(
-                    'Wireless Touchpad\nDrag to move • Tap = Left Click • Double Tap = Right Click',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: () => _fireMouse({'click': 'left'}),
-                  child: const Text('Left Click'),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: () => _fireMouse({'click': 'right'}),
-                  child: const Text('Right Click'),
-                ),
-              ),
-              const SizedBox(width: 6),
-              IconButton(
-                tooltip: 'Scroll Up',
-                icon: const Icon(Icons.arrow_upward),
-                onPressed: () => _fireMouse({'scroll': 3}),
-              ),
-              IconButton(
-                tooltip: 'Scroll Down',
-                icon: const Icon(Icons.arrow_downward),
-                onPressed: () => _fireMouse({'scroll': -3}),
-              ),
-            ],
-          ),
+              )),
         ],
-      ),
+      ],
     );
   }
 
@@ -976,7 +1066,7 @@ class _MainShellState extends State<MainShell> {
         ),
         const SizedBox(height: 14),
         ElevatedButton.icon(
-          onPressed: _checkingUpdate ? null : () => _checkForUpdate(manual: true),
+          onPressed: _checkingUpdate ? null : () => _checkForUpdate(autoDownload: true),
           icon: const Icon(Icons.system_update_alt),
           label: Text(
             _checkingUpdate ? 'Checking...' : 'Check & Update Now',

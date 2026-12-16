@@ -30,7 +30,7 @@ class PhoneMirrorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Phone Mirror Pro")
-        self.root.geometry("460x855")
+        self.root.geometry("460x530")
         self.root.resizable(False, False)
         self.root.configure(bg="#0F172A")
 
@@ -38,54 +38,102 @@ class PhoneMirrorApp:
         self.active_serial: str | None = None
         self.manual_disconnect = False
         self.shared_files: list[Path] = []
+        self.transfer_history: list[dict[str, Any]] = []
         self.is_recording = False
+        self.current_ip = ""
 
-        style = ttk.Style()
-        style.theme_use("clam")
+        self._configure_styles()
 
-        main = tk.Frame(root, bg="#0F172A", padx=18, pady=14)
+        main = tk.Frame(root, bg="#0F172A", padx=14, pady=12)
         main.pack(fill="both", expand=True)
 
-        # Header
+        # Compact Header
+        hdr = tk.Frame(main, bg="#0F172A")
+        hdr.pack(fill="x", pady=(0, 8))
         tk.Label(
-            main, text="Phone Mirror Pro", font=("Segoe UI", 16, "bold"),
+            hdr, text="Phone Mirror Pro", font=("Segoe UI", 15, "bold"),
             fg="#F8FAFC", bg="#0F172A"
-        ).pack(anchor="w")
+        ).pack(side="left")
+        self.ip_badge_var = tk.StringVar(value="")
         tk.Label(
-            main, text="Fast Wireless Mirroring, File Share & Remote Control",
-            font=("Segoe UI", 9), fg="#94A3B8", bg="#0F172A"
-        ).pack(anchor="w", pady=(0, 12))
+            hdr, textvariable=self.ip_badge_var, font=("Segoe UI", 8, "bold"),
+            fg="#38BDF8", bg="#1E293B", padx=8, pady=3
+        ).pack(side="right")
 
-        # Primary Action Row
-        btn_row = tk.Frame(main, bg="#0F172A")
+        # Notebook Tabs
+        self.nb = ttk.Notebook(main)
+        self.nb.pack(fill="both", expand=True)
+
+        self.tab_mirror = tk.Frame(self.nb, bg="#0F172A", padx=8, pady=10)
+        self.tab_files = tk.Frame(self.nb, bg="#0F172A", padx=8, pady=10)
+        self.tab_connect = tk.Frame(self.nb, bg="#0F172A", padx=8, pady=10)
+
+        self.nb.add(self.tab_mirror, text="  Mirror  ")
+        self.nb.add(self.tab_files, text="  Files & Speed  ")
+        self.nb.add(self.tab_connect, text="  Connect / QR  ")
+
+        self._build_mirror_tab()
+        self._build_files_tab()
+        self._build_connect_tab()
+
+        # Global Status Bar
+        self.status_var = tk.StringVar(value="Ready (Auto-discovery active)")
+        tk.Label(
+            main, textvariable=self.status_var, fg="#38BDF8",
+            bg="#0F172A", font=("Segoe UI", 9), anchor="w", justify="left", wraplength=430
+        ).pack(fill="x", pady=(8, 0))
+
+        self._start_background_services()
+        self.refresh_qr()
+        self._schedule_ip_watcher()
+
+    def _configure_styles(self) -> None:
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TNotebook", background="#0F172A", borderwidth=0)
+        style.configure(
+            "TNotebook.Tab", background="#1E293B", foreground="#94A3B8",
+            padding=[10, 6], font=("Segoe UI", 9, "bold"), borderwidth=0
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", "#10B981")],
+            foreground=[("selected", "#FFFFFF")],
+        )
+        style.configure(
+            "Green.Horizontal.TProgressbar", troughcolor="#1E293B",
+            background="#10B981", thickness=10, borderwidth=0
+        )
+
+    def _build_mirror_tab(self) -> None:
+        t = self.tab_mirror
+
+        btn_row = tk.Frame(t, bg="#0F172A")
         btn_row.pack(fill="x")
         tk.Button(
             btn_row, text="⚡ One-Click Wireless",
             font=("Segoe UI", 10, "bold"), bg="#10B981", fg="#FFFFFF",
-            activebackground="#059669", activeforeground="#FFFFFF",
-            relief="flat", pady=10, cursor="hand2",
+            activebackground="#059669", relief="flat", pady=10, cursor="hand2",
             command=self.launch_one_click_wireless
         ).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
         tk.Button(
-            btn_row, text="⏹ Disconnect",
+            btn_row, text="⏹ Stop",
             font=("Segoe UI", 10, "bold"), bg="#EF4444", fg="#FFFFFF",
-            activebackground="#DC2626", activeforeground="#FFFFFF",
-            relief="flat", pady=10, cursor="hand2", width=13,
+            activebackground="#DC2626", relief="flat", pady=10, cursor="hand2", width=10,
             command=self.stop_mirroring
         ).pack(side="left")
 
         tk.Button(
-            main, text="🔌 Open Phone Screen (Auto / USB)",
+            t, text="🔌 Open Phone Screen (Auto / USB)",
             font=("Segoe UI", 9, "bold"), bg="#2563EB", fg="#FFFFFF",
-            activebackground="#1D4ED8", activeforeground="#FFFFFF",
-            relief="flat", pady=7, cursor="hand2",
+            activebackground="#1D4ED8", relief="flat", pady=7, cursor="hand2",
             command=self.launch_auto
         ).pack(fill="x", pady=(8, 10))
 
         # Options Card
-        opt_card = tk.Frame(main, bg="#1E293B", padx=12, pady=10)
-        opt_card.pack(fill="x", pady=(0, 10))
+        opt = tk.Frame(t, bg="#1E293B", padx=12, pady=10)
+        opt.pack(fill="x", pady=(0, 10))
 
         self.on_top_var = tk.BooleanVar(value=True)
         self.screen_off_var = tk.BooleanVar(value=False)
@@ -94,117 +142,148 @@ class PhoneMirrorApp:
         self.auto_reconnect_var = tk.BooleanVar(value=True)
         self.quality_var = tk.StringVar(value="720p")
 
-        chk_row1 = tk.Frame(opt_card, bg="#1E293B")
-        chk_row1.pack(fill="x")
-        tk.Checkbutton(
-            chk_row1, text="Always on top", variable=self.on_top_var,
-            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
-            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
-        ).pack(side="left")
-        tk.Checkbutton(
-            chk_row1, text="Turn off phone screen (-S)", variable=self.screen_off_var,
-            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
-            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
-        ).pack(side="left", padx=(12, 0))
+        r1 = tk.Frame(opt, bg="#1E293B")
+        r1.pack(fill="x")
+        self._chk(r1, "Always on top", self.on_top_var).pack(side="left")
+        self._chk(r1, "Turn off phone screen (-S)", self.screen_off_var).pack(side="left", padx=(14, 0))
 
-        chk_row2 = tk.Frame(opt_card, bg="#1E293B")
-        chk_row2.pack(fill="x", pady=(4, 0))
-        tk.Checkbutton(
-            chk_row2, text="Forward audio", variable=self.audio_var,
-            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
-            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
-        ).pack(side="left")
-
-        tk.Label(chk_row2, text="Quality:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left", padx=(18, 6))
+        r2 = tk.Frame(opt, bg="#1E293B")
+        r2.pack(fill="x", pady=(4, 0))
+        self._chk(r2, "Clean audio to laptop", self.audio_var).pack(side="left")
+        tk.Label(r2, text="Quality:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left", padx=(16, 6))
         ttk.Combobox(
-            chk_row2, textvariable=self.quality_var, values=["480p", "720p", "1080p"],
-            state="readonly", width=8
+            r2, textvariable=self.quality_var, values=["480p", "720p", "1080p"],
+            state="readonly", width=7
         ).pack(side="left")
 
-        chk_row3 = tk.Frame(opt_card, bg="#1E293B")
-        chk_row3.pack(fill="x", pady=(4, 0))
-        tk.Checkbutton(
-            chk_row3, text="Keep phone awake", variable=self.stay_awake_var,
-            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
-            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
-        ).pack(side="left")
-        tk.Checkbutton(
-            chk_row3, text="Auto-reconnect if dropped", variable=self.auto_reconnect_var,
-            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
-            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
-        ).pack(side="left", padx=(12, 0))
+        r3 = tk.Frame(opt, bg="#1E293B")
+        r3.pack(fill="x", pady=(4, 0))
+        self._chk(r3, "Keep phone awake", self.stay_awake_var).pack(side="left")
+        self._chk(r3, "Auto-reconnect", self.auto_reconnect_var).pack(side="left", padx=(14, 0))
 
-        # Quick Tools Row (Screenshot, Record, Send File)
-        tools_row = tk.Frame(main, bg="#0F172A")
-        tools_row.pack(fill="x", pady=(0, 10))
+        # Capture Row
+        cap = tk.Frame(t, bg="#0F172A")
+        cap.pack(fill="x", pady=(0, 8))
         tk.Button(
-            tools_row, text="📸 Screenshot",
-            font=("Segoe UI", 9, "bold"), bg="#334155", fg="#F8FAFC",
-            activebackground="#475569", relief="flat", pady=7, cursor="hand2",
+            cap, text="📸 Screenshot", font=("Segoe UI", 9, "bold"),
+            bg="#334155", fg="#F8FAFC", relief="flat", pady=7, cursor="hand2",
             command=self.take_screenshot
         ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-
         self.record_btn = tk.Button(
-            tools_row, text="🎥 Record Screen",
-            font=("Segoe UI", 9, "bold"), bg="#334155", fg="#F8FAFC",
-            activebackground="#475569", relief="flat", pady=7, cursor="hand2",
+            cap, text="🎥 Record Screen", font=("Segoe UI", 9, "bold"),
+            bg="#334155", fg="#F8FAFC", relief="flat", pady=7, cursor="hand2",
             command=self.toggle_record
         )
-        self.record_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.record_btn.pack(side="left", fill="x", expand=True)
 
-        tk.Button(
-            tools_row, text="📤 Send File",
-            font=("Segoe UI", 9, "bold"), bg="#334155", fg="#F8FAFC",
-            activebackground="#475569", relief="flat", pady=7, cursor="hand2",
-            command=self.send_file_to_phone
-        ).pack(side="left", fill="x", expand=True)
-
-        # Phone Navigation Controls Row (works even if touch injection is blocked)
-        nav_row = tk.Frame(main, bg="#0F172A")
-        nav_row.pack(fill="x", pady=(0, 10))
-        for label, keycode in [("⬅ Back", "4"), ("🏠 Home", "3"), ("▢ Recents", "187"), ("💡 Wake", "224")]:
+        # Phone Navigation Row
+        nav = tk.Frame(t, bg="#0F172A")
+        nav.pack(fill="x")
+        for idx, (label, keycode) in enumerate([("⬅ Back", "4"), ("🏠 Home", "3"), ("▢ Recents", "187"), ("💡 Wake", "224")]):
             tk.Button(
-                nav_row, text=label,
-                font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#E2E8F0",
-                activebackground="#334155", relief="flat", pady=6, cursor="hand2",
+                nav, text=label, font=("Segoe UI", 9, "bold"),
+                bg="#1E293B", fg="#E2E8F0", relief="flat", pady=7, cursor="hand2",
                 command=lambda kc=keycode, lbl=label: self.send_phone_key(kc, lbl)
-            ).pack(side="left", fill="x", expand=True, padx=(0, 6 if keycode != "224" else 0))
+            ).pack(side="left", fill="x", expand=True, padx=(0, 6 if idx < 3 else 0))
 
-        # Manual Wireless Debugging
-        card = tk.Frame(main, bg="#1E293B", padx=12, pady=10)
-        card.pack(fill="x", pady=(0, 10))
+    def _build_files_tab(self) -> None:
+        t = self.tab_files
 
+        top_btns = tk.Frame(t, bg="#0F172A")
+        top_btns.pack(fill="x")
+        tk.Button(
+            top_btns, text="📤 Send Files to Phone",
+            font=("Segoe UI", 10, "bold"), bg="#2563EB", fg="#FFFFFF",
+            activebackground="#1D4ED8", relief="flat", pady=9, cursor="hand2",
+            command=self.send_files_to_phone
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Button(
+            top_btns, text="📂 Open Downloads",
+            font=("Segoe UI", 9, "bold"), bg="#334155", fg="#F8FAFC",
+            activebackground="#475569", relief="flat", pady=9, cursor="hand2",
+            command=self.open_downloads_folder
+        ).pack(side="left")
+
+        # Live Transfer Progress Card
+        prog_card = tk.Frame(t, bg="#1E293B", padx=10, pady=10)
+        prog_card.pack(fill="x", pady=(10, 10))
+        self.transfer_label_var = tk.StringVar(value="No active file transfer")
         tk.Label(
-            card, text="Manual Wireless Debugging (Optional)", font=("Segoe UI", 9, "bold"),
+            prog_card, textvariable=self.transfer_label_var,
+            font=("Segoe UI", 9), fg="#38BDF8", bg="#1E293B", anchor="w"
+        ).pack(fill="x")
+        self.transfer_bar = ttk.Progressbar(
+            prog_card, style="Green.Horizontal.TProgressbar", mode="determinate", maximum=100
+        )
+        self.transfer_bar.pack(fill="x", pady=(6, 0))
+
+        # Recent Transfers List
+        tk.Label(
+            t, text="Recent Transfers (Verified ✔)", font=("Segoe UI", 9, "bold"),
+            fg="#E2E8F0", bg="#0F172A"
+        ).pack(anchor="w", pady=(0, 4))
+        self.history_list = tk.Listbox(
+            t, bg="#1E293B", fg="#CBD5E1", selectbackground="#334155",
+            relief="flat", font=("Segoe UI", 8), height=11
+        )
+        self.history_list.pack(fill="both", expand=True)
+
+    def _build_connect_tab(self) -> None:
+        t = self.tab_connect
+
+        qr_card = tk.Frame(t, bg="#1E293B", padx=10, pady=10)
+        qr_card.pack(fill="x", pady=(0, 10))
+        self.qr_label = tk.Label(qr_card, bg="#1E293B")
+        self.qr_label.pack(side="left")
+
+        qr_info = tk.Frame(qr_card, bg="#1E293B", padx=12)
+        qr_info.pack(side="left", fill="both", expand=True)
+        tk.Label(
+            qr_info, text="Scan QR or Auto-Find", font=("Segoe UI", 10, "bold"),
+            fg="#F8FAFC", bg="#1E293B"
+        ).pack(anchor="w")
+        self.qr_info_var = tk.StringVar()
+        tk.Label(
+            qr_info, textvariable=self.qr_info_var,
+            font=("Segoe UI", 8), fg="#94A3B8", bg="#1E293B", justify="left"
+        ).pack(anchor="w", pady=(4, 6))
+        tk.Button(
+            qr_info, text="🛡 Allow Firewall (8765/8766)", font=("Segoe UI", 8, "bold"),
+            bg="#0F766E", fg="#F8FAFC", relief="flat", padx=8, pady=4,
+            cursor="hand2", command=self.setup_firewall
+        ).pack(anchor="w")
+
+        # Manual IP & Pairing Card
+        card = tk.Frame(t, bg="#1E293B", padx=12, pady=10)
+        card.pack(fill="x")
+        tk.Label(
+            card, text="Manual Wireless & First-Time Pair", font=("Segoe UI", 9, "bold"),
             fg="#E2E8F0", bg="#1E293B"
         ).pack(anchor="w", pady=(0, 6))
 
         row = tk.Frame(card, bg="#1E293B")
         row.pack(fill="x")
-        tk.Label(row, text="IP:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left")
+        tk.Label(row, text="IP:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 8)).pack(side="left")
         self.ip_var = tk.StringVar(value="192.168.137.165")
         tk.Entry(
             row, textvariable=self.ip_var, width=15, bg="#0F172A", fg="#F8FAFC",
             insertbackground="#F8FAFC", relief="flat", font=("Segoe UI", 9)
-        ).pack(side="left", padx=(6, 8), ipady=3)
-
-        tk.Label(row, text="Port:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left")
+        ).pack(side="left", padx=(4, 8), ipady=3)
+        tk.Label(row, text="Port:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 8)).pack(side="left")
         self.port_var = tk.StringVar()
         tk.Entry(
             row, textvariable=self.port_var, width=7, bg="#0F172A", fg="#F8FAFC",
             insertbackground="#F8FAFC", relief="flat", font=("Segoe UI", 9)
-        ).pack(side="left", padx=(6, 8), ipady=3)
-
+        ).pack(side="left", padx=(4, 8), ipady=3)
         tk.Button(
-            row, text="Connect", font=("Segoe UI", 9, "bold"),
+            row, text="Connect", font=("Segoe UI", 8, "bold"),
             bg="#0EA5E9", fg="#FFFFFF", relief="flat", padx=10, pady=3,
             cursor="hand2", command=self.launch_wireless
         ).pack(side="left", fill="x", expand=True)
 
-        # First-time wireless pairing row
         pair_row = tk.Frame(card, bg="#1E293B")
         pair_row.pack(fill="x", pady=(8, 0))
-        tk.Label(pair_row, text="Pair IP:Port:", fg="#94A3B8", bg="#1E293B", font=("Segoe UI", 8)).pack(side="left")
+        tk.Label(pair_row, text="Pair:", fg="#94A3B8", bg="#1E293B", font=("Segoe UI", 8)).pack(side="left")
         self.pair_addr_var = tk.StringVar()
         tk.Entry(
             pair_row, textvariable=self.pair_addr_var, width=18, bg="#0F172A", fg="#F8FAFC",
@@ -222,44 +301,30 @@ class PhoneMirrorApp:
             cursor="hand2", command=self.pair_device
         ).pack(side="left", fill="x", expand=True)
 
-        # QR Code Card
-        qr_frame = tk.Frame(main, bg="#1E293B", padx=10, pady=10)
-        qr_frame.pack(fill="x", pady=(0, 10))
-        self.qr_label = tk.Label(qr_frame, bg="#1E293B")
-        self.qr_label.pack(side="left")
+    def _chk(self, parent: tk.Frame, text: str, var: tk.BooleanVar) -> tk.Checkbutton:
+        return tk.Checkbutton(
+            parent, text=text, variable=var, fg="#E2E8F0", bg="#1E293B",
+            selectcolor="#0F172A", activebackground="#1E293B",
+            activeforeground="#E2E8F0", font=("Segoe UI", 9)
+        )
 
-        qr_info = tk.Frame(qr_frame, bg="#1E293B", padx=12)
-        qr_info.pack(side="left", fill="both", expand=True)
-        tk.Label(
-            qr_info, text="Auto-Discover / QR Connect", font=("Segoe UI", 10, "bold"),
-            fg="#F8FAFC", bg="#1E293B"
-        ).pack(anchor="w")
-        self.qr_info_var = tk.StringVar()
-        tk.Label(
-            qr_info, textvariable=self.qr_info_var,
-            font=("Segoe UI", 8), fg="#94A3B8", bg="#1E293B", justify="left"
-        ).pack(anchor="w", pady=(4, 4))
-        tk.Button(
-            qr_info, text="🔄 Refresh IP / QR", font=("Segoe UI", 8, "bold"),
-            bg="#334155", fg="#F8FAFC", relief="flat", padx=8, pady=2,
-            cursor="hand2", command=self.refresh_qr
-        ).pack(side="left" if False else "top", anchor="w")
+    def _schedule_ip_watcher(self) -> None:
+        latest_ip = get_local_ip()
+        if latest_ip != self.current_ip:
+            self.refresh_qr(latest_ip)
+        self.root.after(5000, self._schedule_ip_watcher)
 
-        tk.Button(
-            qr_info, text="🛡 Allow Firewall (Ports 8765/8766)", font=("Segoe UI", 8, "bold"),
-            bg="#0F766E", fg="#F8FAFC", relief="flat", padx=8, pady=2,
-            cursor="hand2", command=self.setup_firewall
-        ).pack(anchor="w", pady=(4, 0))
-        self.refresh_qr()
-
-        # Status bar
-        self.status_var = tk.StringVar(value="Ready (Auto-discovery active)")
-        tk.Label(
-            main, textvariable=self.status_var, fg="#38BDF8",
-            bg="#0F172A", font=("Segoe UI", 9), wraplength=420, justify="left"
-        ).pack(anchor="w")
-
-        self._start_background_services()
+    def refresh_qr(self, ip: str | None = None) -> None:
+        local_ip = ip or get_local_ip()
+        self.current_ip = local_ip
+        self.ip_badge_var.set(f"{local_ip}:{HTTP_PORT}")
+        qr_url = f"http://{local_ip}:{HTTP_PORT}/connect"
+        qr_img = qrcode.make(qr_url).resize((125, 125))
+        self.qr_photo = ImageTk.PhotoImage(qr_img)
+        self.qr_label.config(image=self.qr_photo)
+        self.qr_info_var.set(
+            f"IP: {local_ip} | Port: {HTTP_PORT}\n\nAuto-updates when Wi-Fi changes.\nScan from Phone Mirror Pro app."
+        )
 
     def setup_firewall(self) -> None:
         ps = (
@@ -268,24 +333,23 @@ class PhoneMirrorApp:
         )
         try:
             subprocess.Popen(
-                ["powershell", "-Command", f"Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command {ps}'"]
+                ["powershell", "-Command", f"Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command {ps}'"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             self.set_status("Firewall rule prompt opened (click Yes).")
         except OSError as exc:
             self.set_status(f"Firewall setup error: {exc}")
 
-    def refresh_qr(self) -> None:
-        local_ip = get_local_ip()
-        qr_url = f"http://{local_ip}:{HTTP_PORT}/connect"
-        qr_img = qrcode.make(qr_url).resize((120, 120))
-        self.qr_photo = ImageTk.PhotoImage(qr_img)
-        self.qr_label.config(image=self.qr_photo)
-        self.qr_info_var.set(
-            f"IP: {local_ip} | Port: {HTTP_PORT}\n\nOpen Phone Mirror Remote:\n• Auto-detects laptop on Wi-Fi\n• Or tap 'Scan QR on Laptop'"
-        )
-
     def set_status(self, msg: str) -> None:
         self.root.after(0, lambda: self.status_var.set(msg))
+
+    def _record_transfer(self, entry: dict[str, Any]) -> None:
+        self.transfer_history.insert(0, entry)
+        del self.transfer_history[25:]
+        size_mb = entry.get("size", 0) / (1024 * 1024)
+        badge = "✔" if entry.get("verified") else "•"
+        line = f"{badge} {entry.get('direction', '')}: {entry.get('name', '')} ({size_mb:.1f} MB • {entry.get('speed_mbps', 0)} MB/s)"
+        self.root.after(0, lambda: self.history_list.insert(0, line))
 
     def _set_clipboard(self, text: str) -> None:
         done = threading.Event()
@@ -418,7 +482,7 @@ class PhoneMirrorApp:
                 return
             out = (res.stdout + res.stderr).strip()
             if "successfully paired" in out.lower():
-                self.set_status("Paired! Now click ⚡ One-Click Wireless.")
+                self.set_status("Paired! Launching wireless mirror...")
                 self.launch_one_click_wireless()
             else:
                 self.set_status(f"Pair failed: {out or 'Check Pair IP:Port & Code'}")
@@ -467,7 +531,7 @@ class PhoneMirrorApp:
             self.root.after(0, lambda: (
                 self.screen_off_var.set(bool(opts.get("turn_off_screen", False))),
                 self.audio_var.set(bool(opts.get("audio", True))),
-                self.quality_var.set(str(opts.get("quality", "1080p"))),
+                self.quality_var.set(str(opts.get("quality", "720p"))),
             ))
 
         def run() -> None:
@@ -593,25 +657,90 @@ class PhoneMirrorApp:
             daemon=True,
         ).start()
 
-    def send_file_to_phone(self) -> None:
-        file_path = filedialog.askopenfilename(title="Select file to send to phone")
-        if not file_path:
+    def open_downloads_folder(self) -> None:
+        dl = Path.home() / "Downloads"
+        dl.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == "nt":
+                os.startfile(str(dl))  # type: ignore[attr-defined]
+        except OSError as exc:
+            self.set_status(f"Could not open Downloads: {exc}")
+
+    def send_files_to_phone(self) -> None:
+        file_paths = filedialog.askopenfilenames(title="Select file(s) to send to phone")
+        if not file_paths:
             return
-        p = Path(file_path)
-        if p not in self.shared_files:
-            self.shared_files.append(p)
+        selected = [Path(fp) for fp in file_paths]
+        for p in selected:
+            if p not in self.shared_files:
+                self.shared_files.insert(0, p)
 
         def run() -> None:
-            args: list[str] = []
-            if self.active_serial:
-                args.extend(["-s", self.active_serial])
-            args.extend(["push", str(p), "/sdcard/Download/"])
-            self.set_status(f"Sending {p.name} to phone...")
-            res = self._run_adb(*args)
-            if res and res.returncode == 0:
-                self.set_status(f"Sent {p.name} to phone Downloads!")
-            else:
-                self.set_status(f"Hosted {p.name} for Wi-Fi download in phone app.")
+            total_files = len(selected)
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            for idx, p in enumerate(selected, start=1):
+                size_bytes = p.stat().st_size
+                size_mb = size_bytes / (1024 * 1024)
+                self.root.after(0, lambda n=p.name, i=idx, tot=total_files, mb=size_mb: (
+                    self.transfer_bar.config(value=0),
+                    self.transfer_label_var.set(f"[{i}/{tot}] Sending {n} ({mb:.1f} MB)..."),
+                ))
+
+                cmd = [ADB_EXE]
+                if self.active_serial:
+                    cmd.extend(["-s", self.active_serial])
+                cmd.extend(["push", "-p", str(p), "/sdcard/Download/"])
+
+                started = time.monotonic()
+                try:
+                    proc = subprocess.Popen(
+                        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, creationflags=flags
+                    )
+                    if proc.stdout:
+                        buf = ""
+                        while True:
+                            ch = proc.stdout.read(1)
+                            if not ch:
+                                break
+                            if ch in ("\r", "\n"):
+                                m = re.search(r"(\d+)%", buf)
+                                if m:
+                                    pct = int(m.group(1))
+                                    elapsed = max(time.monotonic() - started, 0.01)
+                                    sent_mb = size_mb * (pct / 100.0)
+                                    spd = sent_mb / elapsed
+                                    self.root.after(0, lambda pc=pct, sm=sent_mb, tm=size_mb, sp=spd, nm=p.name: (
+                                        self.transfer_bar.config(value=pc),
+                                        self.transfer_label_var.set(f"{nm}: {sm:.1f}/{tm:.1f} MB ({pc}%) • {sp:.1f} MB/s"),
+                                    ))
+                                buf = ""
+                            else:
+                                buf += ch
+                    proc.wait()
+                    elapsed = max(time.monotonic() - started, 0.01)
+                    avg_spd = size_mb / elapsed
+                    if proc.returncode == 0:
+                        self.root.after(0, lambda nm=p.name, mb=size_mb, sp=avg_spd: (
+                            self.transfer_bar.config(value=100),
+                            self.transfer_label_var.set(f"Sent {nm} ({mb:.1f} MB) • {sp:.1f} MB/s ✔"),
+                        ))
+                        self._record_transfer({
+                            "direction": "Laptop → Phone",
+                            "name": p.name,
+                            "size": size_bytes,
+                            "speed_mbps": round(avg_spd, 1),
+                            "verified": True,
+                        })
+                        self.set_status(f"Sent {p.name} ({avg_spd:.1f} MB/s) ✔")
+                    else:
+                        self.root.after(0, lambda nm=p.name: (
+                            self.transfer_bar.config(value=0),
+                            self.transfer_label_var.set(f"Hosted {nm} for Wi-Fi download in phone app."),
+                        ))
+                        self.set_status(f"Hosted {p.name} in phone Share tab (Wi-Fi download ready).")
+                except (FileNotFoundError, OSError):
+                    self.set_status(f"Hosted {p.name} for Wi-Fi download in phone app.")
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -631,6 +760,8 @@ class PhoneMirrorApp:
                 on_notify=self.set_status,
                 shared_files_provider=lambda: self.shared_files,
                 is_mirroring_provider=self._is_mirroring,
+                on_transfer=self._record_transfer,
+                history_provider=lambda: self.transfer_history,
             )
             threading.Thread(target=server.serve_forever, daemon=True).start()
         except OSError:

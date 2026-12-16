@@ -10,7 +10,9 @@ from pathlib import Path
 from server_core import (
     DISCOVERY_QUERY,
     build_scrcpy_args,
+    compute_file_sha256,
     create_control_server,
+    parse_range_header,
     sanitize_filename,
     start_discovery_responder,
     unique_dest_path,
@@ -56,8 +58,24 @@ class TestServerCore(unittest.TestCase):
         self.assertNotIn("--stay-awake", args)
         self.assertNotIn("-S", args)
         self.assertNotIn("--no-audio", args)
+        self.assertIn("--audio-source=output", args)
+        self.assertIn("--audio-buffer=35", args)
         self.assertIn("--max-size=1920", args)
         self.assertIn("--video-bit-rate=8M", args)
+
+    def test_parse_range_header_and_sha256(self) -> None:
+        self.assertEqual(parse_range_header("bytes=5-", 12), (5, 11))
+        self.assertEqual(parse_range_header("bytes=2-6", 12), (2, 6))
+        self.assertIsNone(parse_range_header("bytes=50-", 12))
+        self.assertIsNone(parse_range_header("invalid", 12))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "abc.txt"
+            p.write_bytes(b"abc")
+            self.assertEqual(
+                compute_file_sha256(p),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            )
 
     def test_sanitize_and_unique_dest_path(self) -> None:
         self.assertEqual(sanitize_filename("../../secret.txt"), "secret.txt")
@@ -159,12 +177,21 @@ class TestServerCore(unittest.TestCase):
                     self.assertEqual(up_res["filename"], "test_upload.bin")
                 self.assertEqual((dl_dir / "test_upload.bin").read_bytes(), b"fast-wifi-bytes")
 
-                # 6. /files & /files/sample.txt
+                # 6. /files, /files/sample.txt, and resumable Range 206 download
                 with urllib.request.urlopen(f"{base}/files") as r:
                     files_res = json.loads(r.read().decode())
                     self.assertEqual(len(files_res["files"]), 1)
+                    self.assertEqual(len(files_res["files"][0]["sha256"]), 64)
                 with urllib.request.urlopen(f"{base}/files/sample.txt") as r:
                     self.assertEqual(r.read(), b"hello-phone")
+
+                range_req = urllib.request.Request(
+                    f"{base}/files/sample.txt",
+                    headers={"Range": "bytes=6-"},
+                )
+                with urllib.request.urlopen(range_req) as r:
+                    self.assertEqual(r.status, 206)
+                    self.assertEqual(r.read(), b"phone")
 
                 # 7. /media invalid action returns 400
                 bad_req = urllib.request.Request(
@@ -251,7 +278,13 @@ class TestServerCore(unittest.TestCase):
                 with urllib.request.urlopen(req2) as r:
                     res2 = json.loads(r.read().decode())
                     self.assertEqual(res2["status"], "saved")
+                    self.assertEqual(len(res2["sha256"]), 64)
                 self.assertEqual((dl_dir / "video.mp4").read_bytes(), b"hello-world!")
+
+                # 12. /history records completed transfers
+                with urllib.request.urlopen(f"{base}/history") as r:
+                    hist = json.loads(r.read().decode())["history"]
+                    self.assertTrue(any(h["name"] == "video.mp4" and h["verified"] for h in hist))
             finally:
                 server.shutdown()
                 server.server_close()

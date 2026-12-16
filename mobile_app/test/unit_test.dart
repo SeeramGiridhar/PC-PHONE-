@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:phone_mirror_remote/app_logic.dart';
 
@@ -39,15 +40,22 @@ void main() {
       expect(AppLogic.sanitizeLocalFilename('   '), 'downloaded_file.bin');
     });
 
-    test('scaleMouseDelta scales pointer movement', () {
-      expect(AppLogic.scaleMouseDelta(10, -5), {'dx': 18, 'dy': -9});
-    });
-
     test('formatBytesMb and formatReleaseDate format metadata cleanly', () {
       expect(AppLogic.formatBytesMb(31142707), '29.7 MB');
       expect(AppLogic.formatBytesMb(0), '0.0 MB');
       expect(AppLogic.formatReleaseDate('2026-12-16T09:33:00Z'), '2026-12-16');
       expect(AppLogic.formatReleaseDate(''), '');
+    });
+
+    test('sha256Bytes matches standard FIPS 180-4 vectors', () {
+      expect(
+        AppLogic.sha256Bytes(utf8.encode('')),
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      );
+      expect(
+        AppLogic.sha256Bytes(utf8.encode('abc')),
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      );
     });
   });
 }

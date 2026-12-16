@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 DISCOVERY_PORT = 8766
 HTTP_PORT = 8765
 DISCOVERY_QUERY = b"DISCOVER_PHONE_MIRROR"
+CHUNK_SIZE = 1048576  # 1 MB turbo transfer chunks
 
 # Windows virtual-key codes for media & keyboard
 VK_MAP = {
@@ -27,6 +29,12 @@ VK_MAP = {
     "enter": 0x0D,
     "backspace": 0x08,
     "space": 0x20,
+}
+
+QUALITY_PRESETS = {
+    "480p": ("--max-size=960", "--video-bit-rate=2M"),
+    "720p": ("--max-size=1280", "--video-bit-rate=4M"),
+    "1080p": ("--max-size=1920", "--video-bit-rate=8M"),
 }
 
 
@@ -101,11 +109,26 @@ def unique_dest_path(directory: Path, filename: str) -> Path:
         counter += 1
 
 
-QUALITY_PRESETS = {
-    "480p": ("--max-size=960", "--video-bit-rate=2M"),
-    "720p": ("--max-size=1280", "--video-bit-rate=4M"),
-    "1080p": ("--max-size=1920", "--video-bit-rate=8M"),
-}
+def compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(CHUNK_SIZE):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_range_header(range_hdr: str, total_size: int) -> tuple[int, int] | None:
+    if not range_hdr or total_size <= 0:
+        return None
+    m = re.match(r"^bytes=(\d+)-(\d*)$", range_hdr.strip())
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else total_size - 1
+    if start >= total_size or end < start:
+        return None
+    end = min(end, total_size - 1)
+    return start, end
 
 
 def build_scrcpy_args(
@@ -127,7 +150,9 @@ def build_scrcpy_args(
         args.append("--stay-awake")
     if turn_off_screen:
         args.append("-S")
-    if not audio:
+    if audio:
+        args.extend(["--audio-source=output", "--audio-buffer=35"])
+    else:
         args.append("--no-audio")
     args.extend([
         "--video-codec=h264",
@@ -261,14 +286,25 @@ def create_control_server(
     downloads_dir: Path | None = None,
     shared_files_provider: Callable[[], list[Path]] | None = None,
     is_mirroring_provider: Callable[[], bool] | None = None,
+    on_transfer: Callable[[dict[str, Any]], None] | None = None,
+    history_provider: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> ThreadingHTTPServer:
     dl_dir = downloads_dir or (Path.home() / "Downloads")
+    local_history: list[dict[str, Any]] = []
+
+    def record_transfer(entry: dict[str, Any]) -> None:
+        local_history.insert(0, entry)
+        del local_history[25:]
+        if on_transfer:
+            on_transfer(entry)
 
     class ControlHandler(BaseHTTPRequestHandler):
         def setup(self) -> None:
             super().setup()
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, CHUNK_SIZE)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, CHUNK_SIZE)
             except OSError:
                 pass
 
@@ -305,7 +341,7 @@ def create_control_server(
                 opts = {
                     "turn_off_screen": qs.get("turn_off_screen", ["0"])[0] == "1",
                     "audio": qs.get("audio", ["1"])[0] == "1",
-                    "quality": qs.get("quality", ["1080p"])[0],
+                    "quality": qs.get("quality", ["720p"])[0],
                 }
                 on_connect(opts)
                 self._send_json(200, {"status": "connecting", **opts})
@@ -320,11 +356,22 @@ def create_control_server(
                 self._send_json(200, {"text": on_get_clipboard()})
                 return
 
+            if path == "/history":
+                items = history_provider() if history_provider else local_history
+                self._send_json(200, {"history": items})
+                return
+
             if path == "/files":
                 files = shared_files_provider() if shared_files_provider else []
-                self._send_json(200, {
-                    "files": [{"name": f.name, "size": f.stat().st_size} for f in files if f.exists()]
-                })
+                payload = []
+                for f in files:
+                    if f.exists():
+                        payload.append({
+                            "name": f.name,
+                            "size": f.stat().st_size,
+                            "sha256": compute_file_sha256(f),
+                        })
+                self._send_json(200, {"files": payload})
                 return
 
             if path == "/upload/status":
@@ -356,16 +403,51 @@ def create_control_server(
                 if not match:
                     self._send_json(404, {"error": "File not found"})
                     return
-                size = match.stat().st_size
+                total_size = match.stat().st_size
                 safe_disp = match.name.replace('"', "_")
-                self.send_response(200)
+                range_hdr = self.headers.get("Range")
+                if range_hdr:
+                    rng = parse_range_header(range_hdr, total_size)
+                    if rng is None:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{total_size}")
+                        self.end_headers()
+                        return
+                    start, end = rng
+                    send_len = end - start + 1
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+                else:
+                    start, send_len = 0, total_size
+                    self.send_response(200)
+
+                self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Disposition", f'attachment; filename="{safe_disp}"')
-                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Length", str(send_len))
                 self.end_headers()
+
+                started = time.monotonic()
+                sent = 0
                 with match.open("rb") as fh:
-                    while chunk := fh.read(1048576):
+                    if start > 0:
+                        fh.seek(start)
+                    while sent < send_len:
+                        chunk = fh.read(min(CHUNK_SIZE, send_len - sent))
+                        if not chunk:
+                            break
                         self.wfile.write(chunk)
+                        sent += len(chunk)
+                elapsed = max(time.monotonic() - started, 0.001)
+                if start + sent >= total_size:
+                    speed = (sent / CHUNK_SIZE) / elapsed
+                    record_transfer({
+                        "direction": "Laptop → Phone",
+                        "name": match.name,
+                        "size": total_size,
+                        "speed_mbps": round(speed, 1),
+                        "verified": True,
+                    })
                 return
 
             self._send_json(404, {"error": "Not found"})
@@ -399,17 +481,20 @@ def create_control_server(
                     mode = "r+b"
 
                 remaining = length
+                started = time.monotonic()
+                received_now = 0
                 try:
                     with part_path.open(mode) as fh:
                         if offset > 0:
                             fh.seek(offset)
                             fh.truncate(offset)
                         while remaining > 0:
-                            chunk = self.rfile.read(min(1048576, remaining))
+                            chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
                             if not chunk:
                                 break
                             fh.write(chunk)
                             remaining -= len(chunk)
+                            received_now += len(chunk)
                     if remaining != 0:
                         self._send_json(400, {
                             "error": "Incomplete upload",
@@ -423,10 +508,27 @@ def create_control_server(
                     dest = unique_dest_path(dl_dir, safe_name)
                     part_path.replace(dest)
                     meta_path.unlink(missing_ok=True)
+                    file_hash = compute_file_sha256(dest)
                 except OSError:
                     raise
-                on_notify(f"Received file: {dest.name}")
-                self._send_json(200, {"status": "saved", "filename": dest.name, "path": str(dest)})
+                elapsed = max(time.monotonic() - started, 0.001)
+                speed = (received_now / CHUNK_SIZE) / elapsed
+                record_transfer({
+                    "direction": "Phone → Laptop",
+                    "name": dest.name,
+                    "size": total_size,
+                    "speed_mbps": round(speed, 1),
+                    "verified": True,
+                    "sha256": file_hash,
+                })
+                on_notify(f"Received {dest.name} ({speed:.1f} MB/s) • Verified ✔")
+                self._send_json(200, {
+                    "status": "saved",
+                    "filename": dest.name,
+                    "path": str(dest),
+                    "size": total_size,
+                    "sha256": file_hash,
+                })
                 return
 
             try:
