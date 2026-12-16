@@ -4,3 +4,6 @@ config.json
 *.jks
 *.keystore
 keystore-base64.txt
+mobile_app/.dart_tool/
+mobile_app/build/
+mobile_app/pubspec.lock
