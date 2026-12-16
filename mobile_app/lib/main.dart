@@ -1,6 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:open_filex/open_filex.dart';
+
+const int currentBuild = int.fromEnvironment('APP_BUILD', defaultValue: 0);
 
 void main() {
   runApp(const PhoneMirrorRemoteApp());
@@ -34,6 +38,50 @@ class _HomeScreenState extends State<HomeScreen> {
       TextEditingController(text: '192.168.137.1');
   String _status = 'Ready. Scan QR on laptop or tap Connect.';
   bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkForUpdate();
+  }
+
+  Future<void> _checkForUpdate() async {
+    try {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+      final req = await client.getUrl(
+        Uri.parse('https://api.github.com/repos/SeeramGiridhar/PC-PHONE-/releases/latest'),
+      );
+      req.headers.set('User-Agent', 'PhoneMirrorRemote');
+      final res = await req.close();
+      if (res.statusCode != 200) return;
+
+      final body = await res.transform(utf8.decoder).join();
+      final data = jsonDecode(body) as Map<String, dynamic>;
+      final tag = (data['tag_name'] as String?) ?? '';
+      final latestBuild = int.tryParse(tag.split('.').last) ?? 0;
+
+      if (latestBuild > currentBuild) {
+        final assets = (data['assets'] as List?) ?? [];
+        final apkAsset = assets.cast<Map<String, dynamic>>().firstWhere(
+              (a) => (a['name'] as String? ?? '').endsWith('.apk'),
+              orElse: () => {},
+            );
+        final downloadUrl = apkAsset['browser_download_url'] as String?;
+        if (downloadUrl != null && mounted) {
+          setState(() => _status = 'Downloading update $tag...');
+          final apkReq = await client.getUrl(Uri.parse(downloadUrl));
+          final apkRes = await apkReq.close();
+          final file = File('${Directory.systemTemp.path}/phone-mirror-update.apk');
+          await apkRes.pipe(file.openWrite());
+          if (mounted) setState(() => _status = 'Opening installer for $tag...');
+          await OpenFilex.open(file.path);
+        }
+      }
+      client.close();
+    } catch (_) {
+      // Ignore update errors when offline or on hotspot without internet
+    }
+  }
 
   Future<void> _connectUrl(String url) async {
     setState(() {
