@@ -15,6 +15,7 @@ void main() {
     // Mirror tab controls
     expect(find.text('Turn off phone screen'), findsOneWidget);
     expect(find.text('Forward phone audio'), findsOneWidget);
+    expect(find.text('480p'), findsOneWidget);
     expect(find.text('720p'), findsOneWidget);
     expect(find.text('1080p'), findsOneWidget);
     expect(find.text('Connect'), findsOneWidget);

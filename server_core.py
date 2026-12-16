@@ -75,13 +75,20 @@ def unique_dest_path(directory: Path, filename: str) -> Path:
         counter += 1
 
 
+QUALITY_PRESETS = {
+    "480p": ("--max-size=960", "--video-bit-rate=2M"),
+    "720p": ("--max-size=1280", "--video-bit-rate=4M"),
+    "1080p": ("--max-size=1920", "--video-bit-rate=8M"),
+}
+
+
 def build_scrcpy_args(
     scrcpy_exe: str,
     serial: str | None = None,
     always_on_top: bool = True,
     turn_off_screen: bool = False,
     audio: bool = True,
-    quality: str = "1080p",
+    quality: str = "720p",
     record_path: str | None = None,
     stay_awake: bool = True,
 ) -> list[str]:
@@ -96,11 +103,15 @@ def build_scrcpy_args(
         args.append("-S")
     if not audio:
         args.append("--no-audio")
-    args.extend(["--video-codec=h264", "--max-fps=60"])
-    if quality == "720p":
-        args.extend(["--max-size=1280", "--video-bit-rate=4M"])
-    elif quality == "1080p":
-        args.extend(["--max-size=1920", "--video-bit-rate=8M"])
+    args.extend([
+        "--video-codec=h264",
+        "--video-codec-options=i-frame-interval=1",
+        "--video-buffer=0",
+        "--max-fps=60",
+        "--disable-screensaver",
+    ])
+    preset = QUALITY_PRESETS.get(quality, QUALITY_PRESETS["720p"])
+    args.extend(preset)
     if record_path:
         args.extend(["--record", record_path])
     return args

@@ -92,7 +92,7 @@ class PhoneMirrorApp:
         self.audio_var = tk.BooleanVar(value=True)
         self.stay_awake_var = tk.BooleanVar(value=True)
         self.auto_reconnect_var = tk.BooleanVar(value=True)
-        self.quality_var = tk.StringVar(value="1080p")
+        self.quality_var = tk.StringVar(value="720p")
 
         chk_row1 = tk.Frame(opt_card, bg="#1E293B")
         chk_row1.pack(fill="x")
@@ -117,7 +117,7 @@ class PhoneMirrorApp:
 
         tk.Label(chk_row2, text="Quality:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left", padx=(18, 6))
         ttk.Combobox(
-            chk_row2, textvariable=self.quality_var, values=["720p", "1080p"],
+            chk_row2, textvariable=self.quality_var, values=["480p", "720p", "1080p"],
             state="readonly", width=8
         ).pack(side="left")
 
@@ -351,7 +351,15 @@ class PhoneMirrorApp:
                 elif self.scrcpy_proc is proc:
                     self.set_status("Mirroring closed (Ready)")
 
+            def keepalive() -> None:
+                while not self.manual_disconnect and self.scrcpy_proc is proc and proc.poll() is None:
+                    time.sleep(15)
+                    if serial and self.scrcpy_proc is proc and proc.poll() is None:
+                        self._run_adb("-s", serial, "shell", "echo", "ok")
+
             threading.Thread(target=watch, daemon=True).start()
+            if serial:
+                threading.Thread(target=keepalive, daemon=True).start()
             return True
         except (FileNotFoundError, OSError) as exc:
             self.scrcpy_proc = None

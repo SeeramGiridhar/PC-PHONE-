@@ -34,13 +34,21 @@ class TestServerCore(unittest.TestCase):
         self.assertIn("--always-on-top", args)
         self.assertIn("--stay-awake", args)
         self.assertIn("--video-codec=h264", args)
+        self.assertIn("--video-codec-options=i-frame-interval=1", args)
+        self.assertIn("--video-buffer=0", args)
         self.assertIn("--max-fps=60", args)
+        self.assertIn("--disable-screensaver", args)
         self.assertIn("-S", args)
         self.assertIn("--no-audio", args)
         self.assertIn("--max-size=1280", args)
         self.assertIn("--video-bit-rate=4M", args)
         self.assertIn("--record", args)
         self.assertIn("video.mp4", args)
+
+    def test_build_scrcpy_args_480p_fast(self) -> None:
+        args = build_scrcpy_args("scrcpy.exe", quality="480p")
+        self.assertIn("--max-size=960", args)
+        self.assertIn("--video-bit-rate=2M", args)
 
     def test_build_scrcpy_args_1080p_defaults(self) -> None:
         args = build_scrcpy_args("scrcpy.exe", always_on_top=False, audio=True, quality="1080p", stay_awake=False)

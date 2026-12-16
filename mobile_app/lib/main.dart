@@ -56,7 +56,7 @@ class _MainShellState extends State<MainShell> {
   bool _loading = false;
   bool _turnOffScreen = false;
   bool _audio = true;
-  String _quality = '1080p';
+  String _quality = '720p';
   List<Map<String, dynamic>> _laptopFiles = [];
 
   DateTime _lastMouseSent = DateTime.fromMillisecondsSinceEpoch(0);
@@ -497,6 +497,7 @@ class _MainShellState extends State<MainShell> {
                     const Text('Video Quality', style: TextStyle(fontSize: 16)),
                     SegmentedButton<String>(
                       segments: const [
+                        ButtonSegment(value: '480p', label: Text('480p')),
                         ButtonSegment(value: '720p', label: Text('720p')),
                         ButtonSegment(value: '1080p', label: Text('1080p')),
                       ],
