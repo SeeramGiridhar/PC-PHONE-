@@ -78,11 +78,21 @@ jobs:
           name: phone-mirror-remote-apk
           path: mobile_app/build/app/outputs/flutter-apk/app-release.apk
 
+      - name: Generate release notes
+        run: |
+          {
+            echo "### Phone Mirror Pro v1.0.${{ github.run_number }}"
+            echo ""
+            echo "**Recent Changes & Fixes:**"
+            git log -n 8 --pretty=format:"- %s"
+          } > release_notes.txt
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
-          name: Phone Mirror Remote v1.0.${{ github.run_number }}
+          name: Phone Mirror Pro v1.0.${{ github.run_number }}
+          body_path: release_notes.txt
           files: mobile_app/build/app/outputs/flutter-apk/app-release.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

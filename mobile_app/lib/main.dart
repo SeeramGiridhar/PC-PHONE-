@@ -52,6 +52,10 @@ class _MainShellState extends State<MainShell> {
   String _laptopName = '';
   String _updateStatus = 'Tap "Check for Updates" to see the latest version.';
   String _latestTag = '';
+  String _releaseNotes = '';
+  String _releaseDate = '';
+  int _apkSizeBytes = 0;
+  double? _downloadProgress;
   bool _checkingUpdate = false;
   bool _loading = false;
   bool _turnOffScreen = false;
@@ -197,40 +201,72 @@ class _MainShellState extends State<MainShell> {
       final body = await res.transform(utf8.decoder).join();
       final data = jsonDecode(body) as Map<String, dynamic>;
       final tag = (data['tag_name'] as String?) ?? '';
-      if (mounted) setState(() => _latestTag = tag);
+      final notes = (data['body'] as String?) ?? 'No release notes provided.';
+      final pubDate = AppLogic.formatReleaseDate((data['published_at'] as String?) ?? '');
+      final assets = (data['assets'] as List?) ?? [];
+      final apkAsset = assets.cast<Map<String, dynamic>>().firstWhere(
+            (a) => (a['name'] as String? ?? '').endsWith('.apk'),
+            orElse: () => {},
+          );
+      final apkSize = (apkAsset['size'] as int?) ?? 0;
+
+      _safeSetState(() {
+        _latestTag = tag;
+        _releaseNotes = notes;
+        _releaseDate = pubDate;
+        _apkSizeBytes = apkSize;
+      });
 
       if (AppLogic.isNewerRelease(tag, currentBuild)) {
-        final assets = (data['assets'] as List?) ?? [];
-        final apkAsset = assets.cast<Map<String, dynamic>>().firstWhere(
-              (a) => (a['name'] as String? ?? '').endsWith('.apk'),
-              orElse: () => {},
-            );
         final downloadUrl = apkAsset['browser_download_url'] as String?;
         if (downloadUrl != null && mounted) {
-          setState(() {
+          _safeSetState(() {
             _status = 'Downloading update $tag...';
-            _updateStatus = 'Downloading $tag...';
+            _updateStatus = 'Downloading $tag (${AppLogic.formatBytesMb(apkSize)})...';
+            _downloadProgress = 0.0;
           });
           final apkReq = await client.getUrl(Uri.parse(downloadUrl));
           final apkRes = await apkReq.close();
           if (apkRes.statusCode != 200) {
-            _safeSetState(() => _updateStatus = 'Download failed (HTTP ${apkRes.statusCode}).');
+            _safeSetState(() {
+              _updateStatus = 'Download failed (HTTP ${apkRes.statusCode}).';
+              _downloadProgress = null;
+            });
             client.close();
             return;
           }
           final file = File('${Directory.systemTemp.path}/phone-mirror-update.apk');
-          await apkRes.pipe(file.openWrite());
+          final sink = file.openWrite();
+          var received = 0;
+          final total = apkRes.contentLength > 0 ? apkRes.contentLength : apkSize;
+          await for (final chunk in apkRes) {
+            sink.add(chunk);
+            received += chunk.length;
+            if (total > 0) {
+              _safeSetState(() {
+                _downloadProgress = (received / total).clamp(0.0, 1.0);
+                _updateStatus =
+                    'Downloading $tag: ${AppLogic.formatBytesMb(received)} / ${AppLogic.formatBytesMb(total)}';
+              });
+            }
+          }
+          await sink.flush();
+          await sink.close();
           _safeSetState(() {
             _status = 'Opening installer for $tag...';
-            _updateStatus = 'Installing $tag...';
+            _updateStatus = 'Downloaded $tag! Opening Android installer...';
+            _downloadProgress = 1.0;
           });
           final openRes = await OpenFilex.open(file.path);
           if (openRes.type != ResultType.done) {
             _safeSetState(() => _updateStatus = 'Allow "Install unknown apps" to update (${openRes.message}).');
           }
         }
-      } else if (mounted) {
-        setState(() => _updateStatus = 'You are on the latest version (v1.0.$currentBuild).');
+      } else {
+        _safeSetState(() {
+          _updateStatus = 'You are on the latest version (v1.0.$currentBuild).';
+          _downloadProgress = null;
+        });
       }
       client.close();
     } catch (e) {
@@ -759,11 +795,58 @@ class _MainShellState extends State<MainShell> {
   }
 
   Widget _buildUpdatesTab() {
-    return Padding(
+    return ListView(
       padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
+      children: [
+        Card(
+          color: const Color(0xFF1E293B),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('App Updates', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 10),
+                Text('Installed Version: v1.0.$currentBuild', style: const TextStyle(color: Color(0xFFCBD5E1))),
+                const SizedBox(height: 4),
+                Text(
+                  'Latest on GitHub: ${_latestTag.isEmpty ? "Not checked" : _latestTag}'
+                  '${_releaseDate.isNotEmpty ? " ($_releaseDate)" : ""}'
+                  '${_apkSizeBytes > 0 ? " • ${AppLogic.formatBytesMb(_apkSizeBytes)}" : ""}',
+                  style: const TextStyle(color: Color(0xFF38BDF8)),
+                ),
+                const SizedBox(height: 10),
+                Text(_updateStatus, style: const TextStyle(fontSize: 13, color: Color(0xFF94A3B8))),
+                if (_downloadProgress != null) ...[
+                  const SizedBox(height: 10),
+                  LinearProgressIndicator(
+                    value: _downloadProgress,
+                    backgroundColor: const Color(0xFF0F172A),
+                    color: const Color(0xFF10B981),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        ElevatedButton.icon(
+          onPressed: _checkingUpdate ? null : () => _checkForUpdate(manual: true),
+          icon: const Icon(Icons.system_update_alt),
+          label: Text(
+            _checkingUpdate ? 'Checking...' : 'Check & Update Now',
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF10B981),
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(vertical: 15),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+        ),
+        if (_releaseNotes.isNotEmpty) ...[
+          const SizedBox(height: 16),
           Card(
             color: const Color(0xFF1E293B),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -772,37 +855,21 @@ class _MainShellState extends State<MainShell> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('App Updates', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 10),
-                  Text('Installed Version: v1.0.$currentBuild', style: const TextStyle(color: Color(0xFFCBD5E1))),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Latest on GitHub: ${_latestTag.isEmpty ? "Not checked" : _latestTag}',
-                    style: const TextStyle(color: Color(0xFF38BDF8)),
+                  const Text(
+                    "What's New & Issues Fixed",
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Color(0xFFF8FAFC)),
                   ),
-                  const SizedBox(height: 10),
-                  Text(_updateStatus, style: const TextStyle(fontSize: 13, color: Color(0xFF94A3B8))),
+                  const SizedBox(height: 8),
+                  Text(
+                    _releaseNotes,
+                    style: const TextStyle(fontSize: 13, color: Color(0xFFCBD5E1), height: 1.45),
+                  ),
                 ],
               ),
             ),
           ),
-          const SizedBox(height: 16),
-          ElevatedButton.icon(
-            onPressed: _checkingUpdate ? null : () => _checkForUpdate(manual: true),
-            icon: const Icon(Icons.system_update_alt),
-            label: Text(
-              _checkingUpdate ? 'Checking...' : 'Check & Update Now',
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-            ),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF10B981),
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(vertical: 15),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            ),
-          ),
         ],
-      ),
+      ],
     );
   }
 }

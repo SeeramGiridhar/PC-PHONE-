@@ -39,4 +39,14 @@ class AppLogic {
       'dy': (dy * factor).round(),
     };
   }
+
+  static String formatBytesMb(int bytes) {
+    if (bytes <= 0) return '0.0 MB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  static String formatReleaseDate(String isoDate) {
+    if (isoDate.trim().isEmpty) return '';
+    return isoDate.split('T').first;
+  }
 }

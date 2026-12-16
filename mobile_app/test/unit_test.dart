@@ -42,5 +42,12 @@ void main() {
     test('scaleMouseDelta scales pointer movement', () {
       expect(AppLogic.scaleMouseDelta(10, -5), {'dx': 18, 'dy': -9});
     });
+
+    test('formatBytesMb and formatReleaseDate format metadata cleanly', () {
+      expect(AppLogic.formatBytesMb(31142707), '29.7 MB');
+      expect(AppLogic.formatBytesMb(0), '0.0 MB');
+      expect(AppLogic.formatReleaseDate('2026-12-16T09:33:00Z'), '2026-12-16');
+      expect(AppLogic.formatReleaseDate(''), '');
+    });
   });
 }
