@@ -109,6 +109,7 @@ class TestServerCore(unittest.TestCase):
     def test_http_control_and_file_transfer(self) -> None:
         events: list[tuple[str, object]] = []
         clipboard = {"text": ""}
+        audio_state = {"enabled": True}
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -127,6 +128,7 @@ class TestServerCore(unittest.TestCase):
                 downloads_dir=dl_dir,
                 shared_files_provider=lambda: [shared_file],
                 is_mirroring_provider=lambda: True,
+                on_toggle_audio=lambda val: audio_state.__setitem__("enabled", val),
             )
             port = server.server_address[1]
             t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -285,6 +287,14 @@ class TestServerCore(unittest.TestCase):
                 with urllib.request.urlopen(f"{base}/history") as r:
                     hist = json.loads(r.read().decode())["history"]
                     self.assertTrue(any(h["name"] == "video.mp4" and h["verified"] for h in hist))
+
+                # 13. /audio?enabled=0 and /audio?enabled=1 toggles live audio
+                with urllib.request.urlopen(f"{base}/audio?enabled=0") as r:
+                    self.assertFalse(json.loads(r.read().decode())["audio"])
+                    self.assertFalse(audio_state["enabled"])
+                with urllib.request.urlopen(f"{base}/audio?enabled=1") as r:
+                    self.assertTrue(json.loads(r.read().decode())["audio"])
+                    self.assertTrue(audio_state["enabled"])
             finally:
                 server.shutdown()
                 server.server_close()

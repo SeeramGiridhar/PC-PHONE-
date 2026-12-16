@@ -832,10 +832,20 @@ class _MainShellState extends State<MainShell> {
                 onChanged: (v) => setState(() => _turnOffScreen = v),
               ),
               SwitchListTile(
-                title: const Text('Clean audio to laptop'),
-                subtitle: const Text('Plays phone audio only on laptop', style: TextStyle(fontSize: 12)),
+                title: const Text('Play phone audio on laptop'),
+                subtitle: const Text('ON: laptop speakers • OFF: phone speakers', style: TextStyle(fontSize: 12)),
                 value: _audio,
-                onChanged: (v) => setState(() => _audio = v),
+                onChanged: (v) async {
+                  setState(() {
+                    _audio = v;
+                    _status = v ? 'Laptop audio: ON' : 'Laptop audio: OFF (plays on phone)';
+                  });
+                  if (AppLogic.isValidHost(_ipController.text)) {
+                    try {
+                      await _getJson('/audio?enabled=${v ? 1 : 0}');
+                    } catch (_) {}
+                  }
+                },
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),

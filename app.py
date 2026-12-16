@@ -149,8 +149,13 @@ class PhoneMirrorApp:
 
         r2 = tk.Frame(opt, bg="#1E293B")
         r2.pack(fill="x", pady=(4, 0))
-        self._chk(r2, "Clean audio to laptop", self.audio_var).pack(side="left")
-        tk.Label(r2, text="Quality:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left", padx=(16, 6))
+        tk.Checkbutton(
+            r2, text="Play phone audio on laptop", variable=self.audio_var,
+            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
+            activebackground="#1E293B", activeforeground="#E2E8F0",
+            font=("Segoe UI", 9), command=self._on_audio_checkbox
+        ).pack(side="left")
+        tk.Label(r2, text="Quality:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left", padx=(12, 6))
         ttk.Combobox(
             r2, textvariable=self.quality_var, values=["480p", "720p", "1080p"],
             state="readonly", width=7
@@ -380,6 +385,22 @@ class PhoneMirrorApp:
         self.root.after(0, read)
         done.wait(timeout=1.0)
         return result[0]
+
+    def _on_audio_checkbox(self) -> None:
+        enabled = self.audio_var.get()
+        self.set_status("Laptop audio: ON" if enabled else "Laptop audio: OFF (audio stays on phone)")
+        if self._is_mirroring():
+            threading.Thread(
+                target=lambda: self._start_scrcpy(self.active_serial),
+                daemon=True,
+            ).start()
+
+    def _on_remote_audio_toggle(self, enabled: bool) -> None:
+        def apply() -> None:
+            self.audio_var.set(enabled)
+            self._on_audio_checkbox()
+
+        self.root.after(0, apply)
 
     def _is_mirroring(self) -> bool:
         return self.scrcpy_proc is not None and self.scrcpy_proc.poll() is None
@@ -762,6 +783,7 @@ class PhoneMirrorApp:
                 is_mirroring_provider=self._is_mirroring,
                 on_transfer=self._record_transfer,
                 history_provider=lambda: self.transfer_history,
+                on_toggle_audio=self._on_remote_audio_toggle,
             )
             threading.Thread(target=server.serve_forever, daemon=True).start()
         except OSError:

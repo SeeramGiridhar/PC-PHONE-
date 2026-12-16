@@ -288,6 +288,7 @@ def create_control_server(
     is_mirroring_provider: Callable[[], bool] | None = None,
     on_transfer: Callable[[dict[str, Any]], None] | None = None,
     history_provider: Callable[[], list[dict[str, Any]]] | None = None,
+    on_toggle_audio: Callable[[bool], None] | None = None,
 ) -> ThreadingHTTPServer:
     dl_dir = downloads_dir or (Path.home() / "Downloads")
     local_history: list[dict[str, Any]] = []
@@ -350,6 +351,14 @@ def create_control_server(
             if path == "/disconnect":
                 on_disconnect()
                 self._send_json(200, {"status": "disconnected"})
+                return
+
+            if path == "/audio":
+                qs = parse_qs(parsed.query)
+                enabled = qs.get("enabled", ["1"])[0] == "1"
+                if on_toggle_audio:
+                    on_toggle_audio(enabled)
+                self._send_json(200, {"status": "ok", "audio": enabled})
                 return
 
             if path == "/clipboard":
