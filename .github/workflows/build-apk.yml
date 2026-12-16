@@ -49,7 +49,12 @@ jobs:
 
       - name: Flutter test
         working-directory: mobile_app
-        run: flutter test
+        run: |
+          if ! flutter test > test.log 2>&1; then
+            tail -n 30 test.log | while IFS= read -r line; do echo "::error::$line"; done
+            cat test.log
+            exit 1
+          fi
 
       - name: Configure persistent release signing keystore
         working-directory: mobile_app

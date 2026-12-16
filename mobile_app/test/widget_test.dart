@@ -40,6 +40,11 @@ void main() {
     await tester.pump();
     expect(find.text('Check & Update Now'), findsOneWidget);
     expect(find.text('All Features in Phone Mirror Pro'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Full Version History (Latest → v1.0.1)'),
+      200,
+      scrollable: find.byType(Scrollable).last,
+    );
     expect(find.text('Full Version History (Latest → v1.0.1)'), findsOneWidget);
 
     // Drain auto-discovery timeout timer before test finishes
