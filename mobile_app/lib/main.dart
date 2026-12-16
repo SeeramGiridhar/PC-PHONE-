@@ -378,12 +378,18 @@ class _MainShellState extends State<MainShell> {
     } catch (_) {}
   }
 
-  void _sendMouseMove(Offset delta) {
+  Future<void> _fireMouse(Map<String, dynamic> body) async {
     if (_ipController.text.trim().isEmpty) return;
+    try {
+      await _postJson('/mouse', body);
+    } catch (_) {}
+  }
+
+  void _sendMouseMove(Offset delta) {
     final now = DateTime.now();
     if (now.difference(_lastMouseSent).inMilliseconds < 25) return;
     _lastMouseSent = now;
-    _postJson('/mouse', {'dx': (delta.dx * 1.8).round(), 'dy': (delta.dy * 1.8).round()}).catchError((_) {});
+    _fireMouse({'dx': (delta.dx * 1.8).round(), 'dy': (delta.dy * 1.8).round()});
   }
 
   @override
@@ -662,8 +668,8 @@ class _MainShellState extends State<MainShell> {
           Expanded(
             child: GestureDetector(
               onPanUpdate: (d) => _sendMouseMove(d.delta),
-              onTap: () => _postJson('/mouse', {'click': 'left'}).catchError((_) {}),
-              onDoubleTap: () => _postJson('/mouse', {'click': 'right'}).catchError((_) {}),
+              onTap: () => _fireMouse({'click': 'left'}),
+              onDoubleTap: () => _fireMouse({'click': 'right'}),
               child: Container(
                 width: double.infinity,
                 decoration: BoxDecoration(
@@ -686,14 +692,14 @@ class _MainShellState extends State<MainShell> {
             children: [
               Expanded(
                 child: OutlinedButton(
-                  onPressed: () => _postJson('/mouse', {'click': 'left'}).catchError((_) {}),
+                  onPressed: () => _fireMouse({'click': 'left'}),
                   child: const Text('Left Click'),
                 ),
               ),
               const SizedBox(width: 10),
               Expanded(
                 child: OutlinedButton(
-                  onPressed: () => _postJson('/mouse', {'click': 'right'}).catchError((_) {}),
+                  onPressed: () => _fireMouse({'click': 'right'}),
                   child: const Text('Right Click'),
                 ),
               ),
