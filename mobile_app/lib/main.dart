@@ -71,7 +71,7 @@ class _MainShellState extends State<MainShell> {
   @override
   void initState() {
     super.initState();
-    _loadSavedIp();
+    _loadSavedPrefs();
     _autoDiscoverLaptop();
     _checkForUpdate(autoDownload: false);
   }
@@ -96,7 +96,7 @@ class _MainShellState extends State<MainShell> {
 
   String get _baseUrl => AppLogic.buildBaseUrl(_ipController.text, port: httpPort);
 
-  Future<void> _loadSavedIp() async {
+  Future<void> _loadSavedPrefs() async {
     try {
       final f = File('${Directory.systemTemp.path}/last_laptop_ip.txt');
       if (await f.exists()) {
@@ -104,6 +104,37 @@ class _MainShellState extends State<MainShell> {
         if (AppLogic.isValidHost(saved)) {
           _ipController.text = saved;
         }
+      }
+      final pf = File('${Directory.systemTemp.path}/mirror_prefs.json');
+      if (await pf.exists()) {
+        final prefs = jsonDecode(await pf.readAsString()) as Map<String, dynamic>;
+        _safeSetState(() {
+          _audio = (prefs['audio'] as bool?) ?? true;
+          _turnOffScreen = (prefs['turn_off_screen'] as bool?) ?? false;
+          final q = (prefs['quality'] as String?) ?? '720p';
+          if (q == '480p' || q == '720p' || q == '1080p') _quality = q;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveMirrorPrefs() async {
+    try {
+      final pf = File('${Directory.systemTemp.path}/mirror_prefs.json');
+      await pf.writeAsString(jsonEncode({
+        'audio': _audio,
+        'turn_off_screen': _turnOffScreen,
+        'quality': _quality,
+      }));
+    } catch (_) {}
+  }
+
+  Future<void> _applySettingsIfMirroring() async {
+    if (!AppLogic.isValidHost(_ipController.text)) return;
+    try {
+      final ping = await _getJson('/ping');
+      if (ping != null && ping['mirroring'] == true) {
+        await _connectMirror();
       }
     } catch (_) {}
   }
@@ -829,22 +860,23 @@ class _MainShellState extends State<MainShell> {
                 title: const Text('Turn off phone screen'),
                 subtitle: const Text('Saves battery while mirroring', style: TextStyle(fontSize: 12)),
                 value: _turnOffScreen,
-                onChanged: (v) => setState(() => _turnOffScreen = v),
+                onChanged: (v) {
+                  setState(() => _turnOffScreen = v);
+                  _saveMirrorPrefs();
+                  _applySettingsIfMirroring();
+                },
               ),
               SwitchListTile(
-                title: const Text('Play phone audio on laptop'),
-                subtitle: const Text('ON: laptop speakers • OFF: phone speakers', style: TextStyle(fontSize: 12)),
+                title: const Text('Play Audio on Laptop'),
+                subtitle: Text(
+                  _audio ? 'ON: Sound plays on Laptop' : 'OFF: Sound stays on Phone (Reels/Videos)',
+                  style: const TextStyle(fontSize: 12),
+                ),
                 value: _audio,
-                onChanged: (v) async {
-                  setState(() {
-                    _audio = v;
-                    _status = v ? 'Laptop audio: ON' : 'Laptop audio: OFF (plays on phone)';
-                  });
-                  if (AppLogic.isValidHost(_ipController.text)) {
-                    try {
-                      await _getJson('/audio?enabled=${v ? 1 : 0}');
-                    } catch (_) {}
-                  }
+                onChanged: (v) {
+                  setState(() => _audio = v);
+                  _saveMirrorPrefs();
+                  _applySettingsIfMirroring();
                 },
               ),
               Padding(
@@ -861,7 +893,11 @@ class _MainShellState extends State<MainShell> {
                         ButtonSegment(value: '1080p', label: Text('1080p')),
                       ],
                       selected: {_quality},
-                      onSelectionChanged: (s) => setState(() => _quality = s.first),
+                      onSelectionChanged: (s) {
+                        setState(() => _quality = s.first);
+                        _saveMirrorPrefs();
+                        _applySettingsIfMirroring();
+                      },
                     ),
                   ],
                 ),
