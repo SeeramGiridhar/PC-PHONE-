@@ -38,5 +38,8 @@ void main() {
     await tester.tap(find.text('Updates'));
     await tester.pump();
     expect(find.text('Check & Update Now'), findsOneWidget);
+
+    // Drain auto-discovery timeout timer before test finishes
+    await tester.pump(const Duration(seconds: 3));
   });
 }

@@ -13,5 +13,9 @@ dependencies:
   mobile_scanner: ^5.2.3
   open_filex: ^4.5.0
 
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
 flutter:
   uses-material-design: true
