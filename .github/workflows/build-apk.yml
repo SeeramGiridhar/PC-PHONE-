@@ -23,6 +23,9 @@ jobs:
           flutter-version: '3.24.0'
           channel: 'stable'
 
+      - name: Run Python server unit tests
+        run: python3 -m unittest discover -s tests -v
+
       - name: Generate Android project & build APK
         working-directory: mobile_app
         run: |
@@ -37,6 +40,7 @@ jobs:
           '
           flutter pub get
           flutter analyze --no-fatal-infos
+          flutter test
           flutter build apk --release --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
 
       - name: Upload APK artifact

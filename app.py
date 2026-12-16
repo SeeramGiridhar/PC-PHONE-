@@ -175,11 +175,8 @@ class PhoneMirrorApp:
         # QR Code Card
         qr_frame = tk.Frame(main, bg="#1E293B", padx=10, pady=10)
         qr_frame.pack(fill="x", pady=(0, 10))
-        local_ip = get_local_ip()
-        qr_url = f"http://{local_ip}:{HTTP_PORT}/connect"
-        qr_img = qrcode.make(qr_url).resize((120, 120))
-        self.qr_photo = ImageTk.PhotoImage(qr_img)
-        tk.Label(qr_frame, image=self.qr_photo, bg="#1E293B").pack(side="left")
+        self.qr_label = tk.Label(qr_frame, bg="#1E293B")
+        self.qr_label.pack(side="left")
 
         qr_info = tk.Frame(qr_frame, bg="#1E293B", padx=12)
         qr_info.pack(side="left", fill="both", expand=True)
@@ -187,11 +184,17 @@ class PhoneMirrorApp:
             qr_info, text="Auto-Discover / QR Connect", font=("Segoe UI", 10, "bold"),
             fg="#F8FAFC", bg="#1E293B"
         ).pack(anchor="w")
+        self.qr_info_var = tk.StringVar()
         tk.Label(
-            qr_info,
-            text=f"IP: {local_ip} | Port: {HTTP_PORT}\n\nOpen Phone Mirror Remote:\n• Auto-detects laptop on Wi-Fi\n• Or tap 'Scan QR on Laptop'",
+            qr_info, textvariable=self.qr_info_var,
             font=("Segoe UI", 8), fg="#94A3B8", bg="#1E293B", justify="left"
-        ).pack(anchor="w", pady=(4, 0))
+        ).pack(anchor="w", pady=(4, 4))
+        tk.Button(
+            qr_info, text="🔄 Refresh IP / QR", font=("Segoe UI", 8, "bold"),
+            bg="#334155", fg="#F8FAFC", relief="flat", padx=8, pady=2,
+            cursor="hand2", command=self.refresh_qr
+        ).pack(anchor="w")
+        self.refresh_qr()
 
         # Status bar
         self.status_var = tk.StringVar(value="Ready (Auto-discovery active)")
@@ -202,15 +205,32 @@ class PhoneMirrorApp:
 
         self._start_background_services()
 
+    def refresh_qr(self) -> None:
+        local_ip = get_local_ip()
+        qr_url = f"http://{local_ip}:{HTTP_PORT}/connect"
+        qr_img = qrcode.make(qr_url).resize((120, 120))
+        self.qr_photo = ImageTk.PhotoImage(qr_img)
+        self.qr_label.config(image=self.qr_photo)
+        self.qr_info_var.set(
+            f"IP: {local_ip} | Port: {HTTP_PORT}\n\nOpen Phone Mirror Remote:\n• Auto-detects laptop on Wi-Fi\n• Or tap 'Scan QR on Laptop'"
+        )
+
     def set_status(self, msg: str) -> None:
         self.root.after(0, lambda: self.status_var.set(msg))
 
     def _set_clipboard(self, text: str) -> None:
+        done = threading.Event()
+
         def apply() -> None:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(text)
-            self.root.update()
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(text)
+                self.root.update()
+            finally:
+                done.set()
+
         self.root.after(0, apply)
+        done.wait(timeout=0.5)
 
     def _get_clipboard(self) -> str:
         result: list[str] = [""]
@@ -239,7 +259,14 @@ class PhoneMirrorApp:
         self.root.after(0, lambda: self.record_btn.config(text="🎥 Record Screen", bg="#334155"))
         self.set_status("Mirroring disconnected")
 
-    def _start_scrcpy(self, serial: str | None = None, record_path: str | None = None) -> None:
+    def _run_adb(self, *adb_args: str, text: bool = True) -> subprocess.CompletedProcess[Any] | None:
+        try:
+            return subprocess.run([ADB_EXE, *adb_args], capture_output=True, text=text)
+        except (FileNotFoundError, OSError) as exc:
+            self.set_status(f"ADB not found or failed: {exc}")
+            return None
+
+    def _start_scrcpy(self, serial: str | None = None, record_path: str | None = None) -> bool:
         if self._is_mirroring() and self.scrcpy_proc is not None:
             self.scrcpy_proc.terminate()
         self.active_serial = serial
@@ -252,12 +279,19 @@ class PhoneMirrorApp:
             quality=self.quality_var.get(),
             record_path=record_path,
         )
-        self.scrcpy_proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.scrcpy_proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            return True
+        except (FileNotFoundError, OSError) as exc:
+            self.scrcpy_proc = None
+            self.set_status(f"scrcpy not found or failed: {exc}")
+            return False
 
     def launch_auto(self) -> None:
         def run() -> None:
             self.set_status("Launching scrcpy...")
-            self._start_scrcpy()
+            if not self._start_scrcpy():
+                return
             self.set_status("Phone mirror started")
             if self.scrcpy_proc:
                 _, err = self.scrcpy_proc.communicate()
@@ -280,14 +314,16 @@ class PhoneMirrorApp:
 
         def run() -> None:
             self.set_status(f"Connecting to {target}...")
-            res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
+            res = self._run_adb("connect", target)
+            if res is None:
+                return
             out = (res.stdout + res.stderr).strip()
             if "connected" not in out.lower():
                 self.set_status(f"Failed: {out or 'Check IP/Port'}")
                 return
             self._save_config(ip, port)
-            self.set_status(f"Mirroring {target}...")
-            self._start_scrcpy(target)
+            if self._start_scrcpy(target):
+                self.set_status(f"Mirroring {target}...")
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -307,46 +343,51 @@ class PhoneMirrorApp:
 
         def run() -> None:
             self.set_status("Checking connected devices...")
-            devs = subprocess.run([ADB_EXE, "devices"], capture_output=True, text=True).stdout
+            devs_res = self._run_adb("devices")
+            if devs_res is None:
+                return
+            devs = devs_res.stdout
             for line in devs.splitlines()[1:]:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] == "device" and (":" in parts[0] or "._adb-tls-connect." in parts[0]):
-                    self.set_status(f"Mirroring {parts[0]}...")
-                    self._start_scrcpy(parts[0])
+                    if self._start_scrcpy(parts[0]):
+                        self.set_status(f"Mirroring {parts[0]}...")
                     return
 
             self.set_status("Scanning Wi-Fi for phone (mDNS)...")
-            mdns = subprocess.run([ADB_EXE, "mdns", "services"], capture_output=True, text=True).stdout
+            mdns_res = self._run_adb("mdns", "services")
+            mdns = mdns_res.stdout if mdns_res else ""
             for line in mdns.splitlines():
                 if "_adb-tls-connect._tcp" in line:
                     m = re.search(r"(\d+\.\d+\.\d+\.\d+:\d+)", line)
                     if m:
                         target = m.group(1)
-                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
-                        if "connected" in (res.stdout + res.stderr).lower():
+                        res = self._run_adb("connect", target)
+                        if res and "connected" in (res.stdout + res.stderr).lower():
                             ip, port = target.split(":", 1)
                             self.root.after(0, lambda: (self.ip_var.set(ip), self.port_var.set(port)))
                             self._save_config(ip, port)
-                            self.set_status(f"Mirroring {target}...")
-                            self._start_scrcpy(target)
+                            if self._start_scrcpy(target):
+                                self.set_status(f"Mirroring {target}...")
                             return
 
             for line in devs.splitlines()[1:]:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] == "device" and ":" not in parts[0]:
                     self.set_status("USB found! Enabling wireless mode...")
-                    subprocess.run([ADB_EXE, "-s", parts[0], "tcpip", "5555"], capture_output=True, text=True)
-                    ip_out = subprocess.run([ADB_EXE, "-s", parts[0], "shell", "ip", "route"], capture_output=True, text=True).stdout
+                    self._run_adb("-s", parts[0], "tcpip", "5555")
+                    ip_res = self._run_adb("-s", parts[0], "shell", "ip", "route")
+                    ip_out = ip_res.stdout if ip_res else ""
                     m = re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", ip_out)
                     if m:
                         ip = m.group(1)
                         target = f"{ip}:5555"
-                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
-                        if "connected" in (res.stdout + res.stderr).lower():
+                        res = self._run_adb("connect", target)
+                        if res and "connected" in (res.stdout + res.stderr).lower():
                             self.root.after(0, lambda: (self.ip_var.set(ip), self.port_var.set("5555")))
                             self._save_config(ip, "5555")
-                            self.set_status(f"Mirroring {target} (you can unplug USB)...")
-                            self._start_scrcpy(target)
+                            if self._start_scrcpy(target):
+                                self.set_status(f"Mirroring {target} (you can unplug USB)...")
                             return
 
             if CONFIG_FILE.exists():
@@ -356,10 +397,10 @@ class PhoneMirrorApp:
                     if ip and port:
                         target = f"{ip}:{port}"
                         self.set_status(f"Trying last saved {target}...")
-                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
-                        if "connected" in (res.stdout + res.stderr).lower():
-                            self.set_status(f"Mirroring {target}...")
-                            self._start_scrcpy(target)
+                        res = self._run_adb("connect", target)
+                        if res and "connected" in (res.stdout + res.stderr).lower():
+                            if self._start_scrcpy(target):
+                                self.set_status(f"Mirroring {target}...")
                             return
                 except Exception:
                     pass
@@ -373,13 +414,13 @@ class PhoneMirrorApp:
             pics = Path.home() / "Pictures"
             pics.mkdir(parents=True, exist_ok=True)
             out_file = pics / f"PhoneMirror_{int(time.time())}.png"
-            cmd = [ADB_EXE]
+            args: list[str] = []
             if self.active_serial:
-                cmd.extend(["-s", self.active_serial])
-            cmd.extend(["exec-out", "screencap", "-p"])
+                args.extend(["-s", self.active_serial])
+            args.extend(["exec-out", "screencap", "-p"])
             self.set_status("Taking screenshot...")
-            res = subprocess.run(cmd, capture_output=True)
-            if res.returncode == 0 and res.stdout:
+            res = self._run_adb(*args, text=False)
+            if res and res.returncode == 0 and res.stdout:
                 out_file.write_bytes(res.stdout)
                 self.set_status(f"Screenshot saved: {out_file.name}")
             else:
@@ -413,13 +454,13 @@ class PhoneMirrorApp:
             self.shared_files.append(p)
 
         def run() -> None:
-            cmd = [ADB_EXE]
+            args: list[str] = []
             if self.active_serial:
-                cmd.extend(["-s", self.active_serial])
-            cmd.extend(["push", str(p), "/sdcard/Download/"])
+                args.extend(["-s", self.active_serial])
+            args.extend(["push", str(p), "/sdcard/Download/"])
             self.set_status(f"Sending {p.name} to phone...")
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode == 0:
+            res = self._run_adb(*args)
+            if res and res.returncode == 0:
                 self.set_status(f"Sent {p.name} to phone Downloads!")
             else:
                 self.set_status(f"Hosted {p.name} for Wi-Fi download in phone app.")

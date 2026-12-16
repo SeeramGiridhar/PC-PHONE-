@@ -67,6 +67,26 @@ class _MainShellState extends State<MainShell> {
     _checkForUpdate();
   }
 
+  @override
+  void dispose() {
+    _ipController.dispose();
+    _kbController.dispose();
+    super.dispose();
+  }
+
+  void _safeSetState(VoidCallback fn) {
+    if (mounted) setState(fn);
+  }
+
+  bool _hasValidIp() {
+    final ip = _ipController.text.trim();
+    if (ip.isEmpty) {
+      _safeSetState(() => _status = 'Please enter your laptop IP or tap Auto-Find.');
+      return false;
+    }
+    return true;
+  }
+
   String get _baseUrl => 'http://${_ipController.text.trim()}:$httpPort';
 
   Future<void> _autoDiscoverLaptop() async {
@@ -206,7 +226,8 @@ class _MainShellState extends State<MainShell> {
   }
 
   Future<void> _connectMirror() async {
-    setState(() {
+    if (!_hasValidIp()) return;
+    _safeSetState(() {
       _loading = true;
       _status = 'Connecting wirelessly...';
     });
@@ -214,20 +235,21 @@ class _MainShellState extends State<MainShell> {
       final off = _turnOffScreen ? '1' : '0';
       final aud = _audio ? '1' : '0';
       final res = await _getJson('/connect?turn_off_screen=$off&audio=$aud&quality=$_quality');
-      setState(() => _status = res != null ? 'Mirroring started on laptop!' : 'Laptop did not respond.');
+      _safeSetState(() => _status = res != null ? 'Mirroring started on laptop!' : 'Laptop did not respond.');
     } catch (e) {
-      setState(() => _status = 'Connection failed: $e');
+      _safeSetState(() => _status = 'Connection failed: $e');
     } finally {
-      setState(() => _loading = false);
+      _safeSetState(() => _loading = false);
     }
   }
 
   Future<void> _disconnectMirror() async {
+    if (!_hasValidIp()) return;
     try {
       await _getJson('/disconnect');
-      setState(() => _status = 'Mirroring stopped.');
+      _safeSetState(() => _status = 'Mirroring stopped.');
     } catch (e) {
-      setState(() => _status = 'Disconnect failed: $e');
+      _safeSetState(() => _status = 'Disconnect failed: $e');
     }
   }
 
@@ -246,13 +268,20 @@ class _MainShellState extends State<MainShell> {
   }
 
   Future<void> _sendFileToLaptop() async {
-    final picked = await FilePicker.platform.pickFiles();
-    if (picked == null || picked.files.single.path == null) return;
+    if (!_hasValidIp()) return;
+    FilePickerResult? picked;
+    try {
+      picked = await FilePicker.platform.pickFiles();
+    } catch (e) {
+      _safeSetState(() => _status = 'File picker error: $e');
+      return;
+    }
+    if (picked == null || picked.files.isEmpty || picked.files.single.path == null) return;
     final file = File(picked.files.single.path!);
     final name = picked.files.single.name;
     final length = await file.length();
 
-    setState(() {
+    _safeSetState(() {
       _loading = true;
       _status = 'Sending $name (${(length / (1024 * 1024)).toStringAsFixed(1)} MB)...';
     });
@@ -264,82 +293,93 @@ class _MainShellState extends State<MainShell> {
       req.headers.set('Content-Length', length.toString());
       await req.addStream(file.openRead());
       final res = await req.close();
-      setState(() => _status = res.statusCode == 200 ? 'Sent $name to laptop Downloads!' : 'Upload failed.');
+      _safeSetState(() => _status = res.statusCode == 200 ? 'Sent $name to laptop Downloads!' : 'Upload failed.');
     } catch (e) {
-      setState(() => _status = 'Upload error: $e');
+      _safeSetState(() => _status = 'Upload error: $e');
     } finally {
       client.close();
-      setState(() => _loading = false);
+      _safeSetState(() => _loading = false);
     }
   }
 
   Future<void> _refreshLaptopFiles() async {
+    if (!_hasValidIp()) return;
     try {
       final res = await _getJson('/files');
       final list = (res?['files'] as List?)?.cast<Map<String, dynamic>>() ?? [];
-      setState(() {
+      _safeSetState(() {
         _laptopFiles = list;
         _status = list.isEmpty ? 'No files shared from laptop yet.' : 'Found ${list.length} shared file(s).';
       });
     } catch (e) {
-      setState(() => _status = 'Could not load laptop files: $e');
+      _safeSetState(() => _status = 'Could not load laptop files: $e');
     }
   }
 
   Future<void> _downloadLaptopFile(String name) async {
-    setState(() => _status = 'Downloading $name...');
+    if (!_hasValidIp()) return;
+    final safeName = name.split('/').last.split('\\').last;
+    _safeSetState(() => _status = 'Downloading $safeName...');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final req = await client.getUrl(Uri.parse('$_baseUrl/files/${Uri.encodeComponent(name)}'));
       final res = await req.close();
-      final outFile = File('${Directory.systemTemp.path}/$name');
+      if (res.statusCode != 200) {
+        _safeSetState(() => _status = 'Download failed (HTTP ${res.statusCode}).');
+        return;
+      }
+      final outFile = File('${Directory.systemTemp.path}/$safeName');
       await res.pipe(outFile.openWrite());
-      setState(() => _status = 'Downloaded $name! Opening...');
+      _safeSetState(() => _status = 'Downloaded $safeName! Opening...');
       await OpenFilex.open(outFile.path);
     } catch (e) {
-      setState(() => _status = 'Download error: $e');
+      _safeSetState(() => _status = 'Download error: $e');
     } finally {
       client.close();
     }
   }
 
   Future<void> _sendClipboard() async {
+    if (!_hasValidIp()) return;
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text ?? '';
     if (text.isEmpty) {
-      setState(() => _status = 'Phone clipboard is empty.');
+      _safeSetState(() => _status = 'Phone clipboard is empty.');
       return;
     }
     try {
       await _postJson('/clipboard', {'text': text});
-      setState(() => _status = 'Clipboard sent to laptop!');
+      _safeSetState(() => _status = 'Clipboard sent to laptop!');
     } catch (e) {
-      setState(() => _status = 'Clipboard error: $e');
+      _safeSetState(() => _status = 'Clipboard error: $e');
     }
   }
 
   Future<void> _pullClipboard() async {
+    if (!_hasValidIp()) return;
     try {
       final res = await _getJson('/clipboard');
       final text = res?['text'] as String? ?? '';
       if (text.isNotEmpty) {
         await Clipboard.setData(ClipboardData(text: text));
-        setState(() => _status = 'Laptop clipboard copied to phone!');
+        _safeSetState(() => _status = 'Laptop clipboard copied to phone!');
       } else {
-        setState(() => _status = 'Laptop clipboard is empty.');
+        _safeSetState(() => _status = 'Laptop clipboard is empty.');
       }
     } catch (e) {
-      setState(() => _status = 'Clipboard error: $e');
+      _safeSetState(() => _status = 'Clipboard error: $e');
     }
   }
 
   Future<void> _sendMedia(String action) async {
+    if (!_hasValidIp()) return;
     try {
       await _postJson('/media', {'action': action});
     } catch (_) {}
   }
 
   void _sendMouseMove(Offset delta) {
+    if (_ipController.text.trim().isEmpty) return;
     final now = DateTime.now();
     if (now.difference(_lastMouseSent).inMilliseconds < 25) return;
     _lastMouseSent = now;
@@ -441,15 +481,21 @@ class _MainShellState extends State<MainShell> {
                 value: _audio,
                 onChanged: (v) => setState(() => _audio = v),
               ),
-              ListTile(
-                title: const Text('Video Quality'),
-                trailing: SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: '720p', label: Text('720p')),
-                    ButtonSegment(value: '1080p', label: Text('1080p')),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('Video Quality', style: TextStyle(fontSize: 16)),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: '720p', label: Text('720p')),
+                        ButtonSegment(value: '1080p', label: Text('1080p')),
+                      ],
+                      selected: {_quality},
+                      onSelectionChanged: (s) => setState(() => _quality = s.first),
+                    ),
                   ],
-                  selected: {_quality},
-                  onSelectionChanged: (s) => setState(() => _quality = s.first),
                 ),
               ),
             ],
@@ -598,9 +644,14 @@ class _MainShellState extends State<MainShell> {
               ElevatedButton(
                 onPressed: () async {
                   final txt = _kbController.text;
-                  if (txt.isEmpty) return;
-                  await _postJson('/keyboard', {'text': txt});
-                  _kbController.clear();
+                  if (txt.isEmpty || !_hasValidIp()) return;
+                  try {
+                    await _postJson('/keyboard', {'text': txt});
+                    _kbController.clear();
+                    _safeSetState(() => _status = 'Text sent to laptop!');
+                  } catch (e) {
+                    _safeSetState(() => _status = 'Keyboard send failed: $e');
+                  }
                 },
                 child: const Text('Send'),
               ),
@@ -718,7 +769,7 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
       appBar: AppBar(title: const Text('Scan Laptop QR')),
       body: MobileScanner(
         onDetect: (capture) {
-          if (_handled) return;
+          if (_handled || !mounted) return;
           for (final barcode in capture.barcodes) {
             final value = barcode.rawValue;
             if (value != null && value.startsWith('http')) {

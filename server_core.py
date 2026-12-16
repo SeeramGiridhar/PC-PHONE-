@@ -262,7 +262,14 @@ def create_control_server(
             path = urlparse(self.path).path
 
             if path == "/upload":
-                length = int(self.headers.get("Content-Length", "0") or "0")
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid Content-Length"})
+                    return
+                if length < 0:
+                    self._send_json(400, {"error": "Invalid Content-Length"})
+                    return
                 filename = self.headers.get("X-Filename", f"upload_{int(time.time())}.bin")
                 dest = unique_dest_path(dl_dir, filename)
                 remaining = length
@@ -301,14 +308,18 @@ def create_control_server(
                 return
 
             if path == "/mouse":
-                dx = int(data.get("dx", 0))
-                dy = int(data.get("dy", 0))
-                if dx or dy:
-                    move_mouse(dx, dy)
-                if "click" in data:
-                    click_mouse(str(data["click"]))
-                if "scroll" in data:
-                    scroll_mouse(int(data["scroll"]))
+                try:
+                    dx = int(float(data.get("dx", 0)))
+                    dy = int(float(data.get("dy", 0)))
+                    if dx or dy:
+                        move_mouse(dx, dy)
+                    if "click" in data:
+                        click_mouse(str(data["click"]))
+                    if "scroll" in data:
+                        scroll_mouse(int(float(data["scroll"])))
+                except (ValueError, TypeError):
+                    self._send_json(400, {"error": "Invalid mouse coordinates"})
+                    return
                 self._send_json(200, {"status": "ok"})
                 return
 
