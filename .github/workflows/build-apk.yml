@@ -20,7 +20,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
+          flutter-version: '3.29.3'
           channel: 'stable'
 
       - name: Run Python server unit tests
@@ -53,7 +53,12 @@ jobs:
 
       - name: Build release APK
         working-directory: mobile_app
-        run: flutter build apk --release --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
+        run: |
+          if ! flutter build apk --release --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }} > build.log 2>&1; then
+            tail -n 35 build.log | while IFS= read -r line; do echo "::error::$line"; done
+            cat build.log
+            exit 1
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
