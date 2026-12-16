@@ -2,12 +2,16 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import tkinter as tk
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tkinter import messagebox, ttk
+
+import qrcode
+from PIL import ImageTk
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 
@@ -32,7 +36,7 @@ class PhoneMirrorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Phone Mirror - Realme 9 SE")
-        self.root.geometry("420x360")
+        self.root.geometry("420x540")
         self.root.resizable(False, False)
         self.root.configure(bg="#0F172A")
 
@@ -116,6 +120,25 @@ class PhoneMirrorApp:
             main, textvariable=self.status_var, fg="#38BDF8",
             bg="#0F172A", font=("Segoe UI", 9)
         ).pack(anchor="w")
+
+        # QR Code section for Phone Mirror Remote APK
+        qr_frame = tk.Frame(main, bg="#1E293B", padx=10, pady=10)
+        qr_frame.pack(fill="x", pady=(10, 0))
+        local_ip = self._get_local_ip()
+        qr_url = f"http://{local_ip}:8765/connect"
+        qr_img = qrcode.make(qr_url).resize((130, 130))
+        self.qr_photo = ImageTk.PhotoImage(qr_img)
+        tk.Label(qr_frame, image=self.qr_photo, bg="#1E293B").pack(side="left")
+        qr_info = tk.Frame(qr_frame, bg="#1E293B", padx=12)
+        qr_info.pack(side="left", fill="both", expand=True)
+        tk.Label(
+            qr_info, text="Scan with Phone App", font=("Segoe UI", 10, "bold"),
+            fg="#F8FAFC", bg="#1E293B"
+        ).pack(anchor="w")
+        tk.Label(
+            qr_info, text=f"IP: {local_ip}\nPort: 8765\n\nOpen Phone Mirror Remote\nand tap 'Scan QR on Laptop'",
+            font=("Segoe UI", 8), fg="#94A3B8", bg="#1E293B", justify="left"
+        ).pack(anchor="w", pady=(4, 0))
 
         self._start_trigger_server()
 
@@ -242,6 +265,16 @@ class PhoneMirrorApp:
             self.set_status("No phone found. Turn on Wireless Debugging or plug USB once.")
 
         threading.Thread(target=run, daemon=True).start()
+
+    def _get_local_ip(self) -> str:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except OSError:
+            return "192.168.137.1"
 
     def _start_trigger_server(self) -> None:
         app = self

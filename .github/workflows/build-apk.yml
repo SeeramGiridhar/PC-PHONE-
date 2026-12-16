@@ -28,7 +28,7 @@ jobs:
           python3 -c '
           p = "android/app/src/main/AndroidManifest.xml"
           s = open(p).read()
-          s = s.replace("<application", "<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <application", 1)
+          s = s.replace("<application", "<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <uses-permission android:name=\"android.permission.CAMERA\"/>\n    <application", 1)
           s = s.replace("<application", "<application android:usesCleartextTraffic=\"true\"", 1)
           open(p, "w").write(s)
           '

@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 
 void main() {
   runApp(const PhoneMirrorRemoteApp());
@@ -31,24 +32,18 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final TextEditingController _ipController =
       TextEditingController(text: '192.168.137.1');
-  String _status = 'Ready. Tap Connect to mirror on laptop.';
+  String _status = 'Ready. Scan QR on laptop or tap Connect.';
   bool _loading = false;
 
-  Future<void> _connectToLaptop() async {
-    final ip = _ipController.text.trim();
-    if (ip.isEmpty) {
-      setState(() => _status = 'Please enter your laptop IP address.');
-      return;
-    }
-
+  Future<void> _connectUrl(String url) async {
     setState(() {
       _loading = true;
-      _status = 'Sending connect signal to $ip:8765...';
+      _status = 'Connecting to $url...';
     });
 
     try {
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
-      final req = await client.getUrl(Uri.parse('http://$ip:8765/connect'));
+      final req = await client.getUrl(Uri.parse(url));
       final res = await req.close();
       if (res.statusCode == 200) {
         setState(() => _status = 'Connected! Check your laptop screen.');
@@ -60,6 +55,29 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() => _status = 'Could not reach laptop ($e). Make sure Phone Mirror is open on laptop.');
     } finally {
       setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _connectToLaptop() async {
+    final ip = _ipController.text.trim();
+    if (ip.isEmpty) {
+      setState(() => _status = 'Please enter your laptop IP address.');
+      return;
+    }
+    await _connectUrl('http://$ip:8765/connect');
+  }
+
+  Future<void> _scanQr() async {
+    final scanned = await Navigator.push<String>(
+      context,
+      MaterialPageRoute(builder: (_) => const QrScannerScreen()),
+    );
+    if (scanned != null && scanned.startsWith('http')) {
+      final uri = Uri.tryParse(scanned);
+      if (uri != null && uri.host.isNotEmpty) {
+        _ipController.text = uri.host;
+      }
+      await _connectUrl(scanned);
     }
   }
 
@@ -79,10 +97,25 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(height: 6),
               const Text(
-                'One-tap wireless connect to your laptop',
+                'Scan QR on laptop or tap Connect',
                 style: TextStyle(fontSize: 14, color: Color(0xFF94A3B8)),
               ),
-              const SizedBox(height: 28),
+              const SizedBox(height: 24),
+              ElevatedButton.icon(
+                onPressed: _loading ? null : _scanQr,
+                icon: const Icon(Icons.qr_code_scanner),
+                label: const Text(
+                  'Scan QR on Laptop',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF2563EB),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+              ),
+              const SizedBox(height: 18),
               TextField(
                 controller: _ipController,
                 keyboardType: TextInputType.number,
@@ -98,7 +131,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 14),
               ElevatedButton(
                 onPressed: _loading ? null : _connectToLaptop,
                 style: ElevatedButton.styleFrom(
@@ -120,6 +153,37 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class QrScannerScreen extends StatefulWidget {
+  const QrScannerScreen({super.key});
+
+  @override
+  State<QrScannerScreen> createState() => _QrScannerScreenState();
+}
+
+class _QrScannerScreenState extends State<QrScannerScreen> {
+  bool _handled = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Scan Laptop QR')),
+      body: MobileScanner(
+        onDetect: (capture) {
+          if (_handled) return;
+          for (final barcode in capture.barcodes) {
+            final value = barcode.rawValue;
+            if (value != null && value.startsWith('http')) {
+              _handled = true;
+              Navigator.pop(context, value);
+              break;
+            }
+          }
+        },
       ),
     );
   }
