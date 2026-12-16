@@ -90,13 +90,27 @@ class _MainShellState extends State<MainShell> {
   String get _baseUrl => AppLogic.buildBaseUrl(_ipController.text, port: httpPort);
 
   Future<void> _autoDiscoverLaptop() async {
-    setState(() => _status = 'Scanning Wi-Fi for laptop...');
+    _safeSetState(() => _status = 'Scanning Wi-Fi for laptop...');
     RawDatagramSocket? socket;
+    var found = false;
     try {
       socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
       socket.broadcastEnabled = true;
       final query = utf8.encode('DISCOVER_PHONE_MIRROR');
       socket.send(query, InternetAddress('255.255.255.255'), discoveryPort);
+
+      try {
+        final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
+        for (final iface in interfaces) {
+          for (final addr in iface.addresses) {
+            final parts = addr.address.split('.');
+            if (parts.length == 4) {
+              final bcast = '${parts[0]}.${parts[1]}.${parts[2]}.255';
+              socket.send(query, InternetAddress(bcast), discoveryPort);
+            }
+          }
+        }
+      } catch (_) {}
 
       final completer = Completer<void>();
       late StreamSubscription<RawSocketEvent> sub;
@@ -108,8 +122,9 @@ class _MainShellState extends State<MainShell> {
               final info = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
               final ip = info['ip'] as String?;
               final name = info['name'] as String? ?? 'Laptop';
-              if (ip != null && ip.isNotEmpty && mounted) {
-                setState(() {
+              if (ip != null && ip.isNotEmpty) {
+                found = true;
+                _safeSetState(() {
                   _ipController.text = ip;
                   _laptopName = name;
                   _status = 'Found $name ($ip)! Ready to connect.';
@@ -121,16 +136,40 @@ class _MainShellState extends State<MainShell> {
         }
       });
 
-      await completer.future.timeout(const Duration(seconds: 2), onTimeout: () {
-        if (mounted && _laptopName.isEmpty) {
-          setState(() => _status = 'Auto-find timed out. Enter IP or Scan QR.');
-        }
-      });
+      await completer.future.timeout(const Duration(seconds: 2), onTimeout: () {});
       await sub.cancel();
     } catch (_) {
-      if (mounted) setState(() => _status = 'Ready. Enter IP or Scan QR.');
     } finally {
       socket?.close();
+    }
+
+    if (!found) {
+      // Fallback probe for Windows Mobile Hotspot gateway (192.168.137.1)
+      final currentIp = _ipController.text.trim();
+      for (final probeIp in {if (currentIp.isNotEmpty) currentIp, '192.168.137.1'}) {
+        try {
+          final client = HttpClient()..connectionTimeout = const Duration(seconds: 1);
+          final req = await client.getUrl(Uri.parse('http://$probeIp:$httpPort/ping'));
+          final res = await req.close();
+          if (res.statusCode == 200) {
+            final body = await res.transform(utf8.decoder).join();
+            final info = jsonDecode(body) as Map<String, dynamic>;
+            final name = info['name'] as String? ?? 'Laptop';
+            found = true;
+            _safeSetState(() {
+              _ipController.text = probeIp;
+              _laptopName = name;
+              _status = 'Connected to $name ($probeIp)!';
+            });
+            client.close();
+            break;
+          }
+          client.close();
+        } catch (_) {}
+      }
+      if (!found) {
+        _safeSetState(() => _status = 'Auto-find timed out. Enter IP or Scan QR.');
+      }
     }
   }
 
@@ -174,15 +213,21 @@ class _MainShellState extends State<MainShell> {
           });
           final apkReq = await client.getUrl(Uri.parse(downloadUrl));
           final apkRes = await apkReq.close();
+          if (apkRes.statusCode != 200) {
+            _safeSetState(() => _updateStatus = 'Download failed (HTTP ${apkRes.statusCode}).');
+            client.close();
+            return;
+          }
           final file = File('${Directory.systemTemp.path}/phone-mirror-update.apk');
           await apkRes.pipe(file.openWrite());
-          if (mounted) {
-            setState(() {
-              _status = 'Opening installer for $tag...';
-              _updateStatus = 'Ready to install $tag!';
-            });
+          _safeSetState(() {
+            _status = 'Opening installer for $tag...';
+            _updateStatus = 'Installing $tag...';
+          });
+          final openRes = await OpenFilex.open(file.path);
+          if (openRes.type != ResultType.done) {
+            _safeSetState(() => _updateStatus = 'Allow "Install unknown apps" to update (${openRes.message}).');
           }
-          await OpenFilex.open(file.path);
         }
       } else if (mounted) {
         setState(() => _updateStatus = 'You are on the latest version (v1.0.$currentBuild).');

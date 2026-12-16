@@ -30,7 +30,7 @@ class PhoneMirrorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Phone Mirror Pro")
-        self.root.geometry("460x785")
+        self.root.geometry("460x810")
         self.root.resizable(False, False)
         self.root.configure(bg="#0F172A")
 
@@ -232,7 +232,13 @@ class PhoneMirrorApp:
             qr_info, text="🔄 Refresh IP / QR", font=("Segoe UI", 8, "bold"),
             bg="#334155", fg="#F8FAFC", relief="flat", padx=8, pady=2,
             cursor="hand2", command=self.refresh_qr
-        ).pack(anchor="w")
+        ).pack(side="left" if False else "top", anchor="w")
+
+        tk.Button(
+            qr_info, text="🛡 Allow Firewall (Ports 8765/8766)", font=("Segoe UI", 8, "bold"),
+            bg="#0F766E", fg="#F8FAFC", relief="flat", padx=8, pady=2,
+            cursor="hand2", command=self.setup_firewall
+        ).pack(anchor="w", pady=(4, 0))
         self.refresh_qr()
 
         # Status bar
@@ -243,6 +249,19 @@ class PhoneMirrorApp:
         ).pack(anchor="w")
 
         self._start_background_services()
+
+    def setup_firewall(self) -> None:
+        ps = (
+            "New-NetFirewallRule -DisplayName 'PhoneMirror HTTP 8765' -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -ErrorAction SilentlyContinue; "
+            "New-NetFirewallRule -DisplayName 'PhoneMirror UDP 8766' -Direction Inbound -Protocol UDP -LocalPort 8766 -Action Allow -ErrorAction SilentlyContinue"
+        )
+        try:
+            subprocess.Popen(
+                ["powershell", "-Command", f"Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command {ps}'"]
+            )
+            self.set_status("Firewall rule prompt opened (click Yes).")
+        except OSError as exc:
+            self.set_status(f"Firewall setup error: {exc}")
 
     def refresh_qr(self) -> None:
         local_ip = get_local_ip()
@@ -340,10 +359,12 @@ class PhoneMirrorApp:
                 if proc.returncode not in (0, None):
                     err_txt = err.decode(errors="ignore").strip().splitlines()
                     msg = err_txt[-1] if err_txt else "scrcpy disconnected"
-                    if self.auto_reconnect_var.get() and serial and retry < 3 and not record_path:
-                        self.set_status(f"Connection dropped ({msg}). Reconnecting ({retry + 1}/3)...")
-                        time.sleep(2.0)
+                    if self.auto_reconnect_var.get() and serial and retry < 10 and not record_path:
+                        delay = 1.5 if retry < 3 else 3.0
+                        self.set_status(f"Connection dropped ({msg}). Reconnecting ({retry + 1}/10)...")
+                        time.sleep(delay)
                         if not self.manual_disconnect:
+                            self._run_adb("reconnect", "offline")
                             self._run_adb("connect", serial)
                             self._start_scrcpy(serial, retry=retry + 1)
                         return
@@ -353,9 +374,12 @@ class PhoneMirrorApp:
 
             def keepalive() -> None:
                 while not self.manual_disconnect and self.scrcpy_proc is proc and proc.poll() is None:
-                    time.sleep(15)
+                    time.sleep(10)
                     if serial and self.scrcpy_proc is proc and proc.poll() is None:
-                        self._run_adb("-s", serial, "shell", "echo", "ok")
+                        res = self._run_adb("-s", serial, "shell", "echo", "ok")
+                        if res is not None and res.returncode != 0:
+                            self._run_adb("reconnect", "offline")
+                            self._run_adb("connect", serial)
 
             threading.Thread(target=watch, daemon=True).start()
             if serial:
@@ -434,6 +458,7 @@ class PhoneMirrorApp:
 
         def run() -> None:
             self.set_status("Checking connected devices...")
+            self._run_adb("reconnect", "offline")
             devs_res = self._run_adb("devices")
             if devs_res is None:
                 return
@@ -488,14 +513,15 @@ class PhoneMirrorApp:
                 try:
                     cfg = json.loads(CONFIG_FILE.read_text())
                     ip, port = cfg.get("ip", ""), cfg.get("port", "")
-                    if ip and port:
-                        target = f"{ip}:{port}"
-                        self.set_status(f"Trying last saved {target}...")
-                        res = self._run_adb("connect", target)
-                        if res and "connected" in (res.stdout + res.stderr).lower():
-                            if self._start_scrcpy(target):
-                                self.set_status(f"Mirroring {target}...")
-                            return
+                    for candidate_port in [p for p in (port, "5555") if p]:
+                        if ip:
+                            target = f"{ip}:{candidate_port}"
+                            self.set_status(f"Trying saved {target}...")
+                            res = self._run_adb("connect", target)
+                            if res and "connected" in (res.stdout + res.stderr).lower():
+                                if self._start_scrcpy(target):
+                                    self.set_status(f"Mirroring {target}...")
+                                return
                 except Exception:
                     pass
 

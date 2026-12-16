@@ -197,6 +197,18 @@ class TestServerCore(unittest.TestCase):
                 )
                 with urllib.request.urlopen(mouse_req) as r:
                     self.assertEqual(json.loads(r.read().decode())["status"], "ok")
+
+                # 10. Incomplete raw upload cleans up .part file and returns 400
+                raw_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                raw_sock.sendall(
+                    b"POST /upload HTTP/1.1\r\nHost: localhost\r\nX-Filename: partial.bin\r\nContent-Length: 100\r\n\r\n12345"
+                )
+                raw_sock.shutdown(socket.SHUT_WR)
+                resp = raw_sock.recv(1024).decode(errors="ignore")
+                raw_sock.close()
+                self.assertIn("400", resp)
+                self.assertFalse((dl_dir / "partial.bin").exists())
+                self.assertFalse((dl_dir / "partial.bin.part").exists())
             finally:
                 server.shutdown()
                 server.server_close()

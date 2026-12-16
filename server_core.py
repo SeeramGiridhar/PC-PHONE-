@@ -43,15 +43,41 @@ def find_tools() -> tuple[str, str]:
     return scrcpy, adb
 
 
+def _is_private_lan_ip(ip: str) -> bool:
+    if ip.startswith("192.168.") or ip.startswith("10."):
+        return True
+    if ip.startswith("172."):
+        parts = ip.split(".")
+        if len(parts) == 4 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+            return True
+    return False
+
+
 def get_local_ip() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
         ip = s.getsockname()[0]
         s.close()
-        return ip
+        if ip and not ip.startswith("127."):
+            return ip
     except OSError:
-        return "192.168.137.1"
+        pass
+
+    try:
+        candidates = []
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and _is_private_lan_ip(ip):
+                candidates.append(ip)
+        for ip in candidates:
+            if ip == "192.168.137.1":
+                return ip
+        if candidates:
+            return candidates[0]
+    except OSError:
+        pass
+    return "192.168.137.1"
 
 
 def sanitize_filename(name: str) -> str:
@@ -198,6 +224,13 @@ def create_control_server(
     dl_dir = downloads_dir or (Path.home() / "Downloads")
 
     class ControlHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(code)
@@ -261,13 +294,14 @@ def create_control_server(
                     self._send_json(404, {"error": "File not found"})
                     return
                 size = match.stat().st_size
+                safe_disp = match.name.replace('"', "_")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Disposition", f'attachment; filename="{match.name}"')
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_disp}"')
                 self.send_header("Content-Length", str(size))
                 self.end_headers()
                 with match.open("rb") as fh:
-                    while chunk := fh.read(65536):
+                    while chunk := fh.read(1048576):
                         self.wfile.write(chunk)
                 return
 
@@ -287,14 +321,24 @@ def create_control_server(
                     return
                 filename = self.headers.get("X-Filename", f"upload_{int(time.time())}.bin")
                 dest = unique_dest_path(dl_dir, filename)
+                tmp_dest = dest.with_suffix(dest.suffix + ".part")
                 remaining = length
-                with dest.open("wb") as fh:
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        remaining -= len(chunk)
+                try:
+                    with tmp_dest.open("wb") as fh:
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(1048576, remaining))
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            remaining -= len(chunk)
+                    if remaining != 0:
+                        tmp_dest.unlink(missing_ok=True)
+                        self._send_json(400, {"error": "Incomplete upload"})
+                        return
+                    tmp_dest.replace(dest)
+                except OSError:
+                    tmp_dest.unlink(missing_ok=True)
+                    raise
                 on_notify(f"Received file: {dest.name}")
                 self._send_json(200, {"status": "saved", "filename": dest.name, "path": str(dest)})
                 return
