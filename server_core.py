@@ -1,0 +1,337 @@
+import ctypes
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, unquote, urlparse
+
+DISCOVERY_PORT = 8766
+HTTP_PORT = 8765
+DISCOVERY_QUERY = b"DISCOVER_PHONE_MIRROR"
+
+# Windows virtual-key codes for media & keyboard
+VK_MAP = {
+    "play_pause": 0xB3,
+    "next": 0xB0,
+    "prev": 0xB1,
+    "vol_up": 0xAF,
+    "vol_down": 0xAE,
+    "mute": 0xAD,
+    "enter": 0x0D,
+    "backspace": 0x08,
+    "space": 0x20,
+}
+
+
+def find_tools() -> tuple[str, str]:
+    scrcpy = shutil.which("scrcpy")
+    if not scrcpy:
+        pkg_root = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+        matches = list(pkg_root.glob("Genymobile.scrcpy*/*/scrcpy.exe"))
+        if matches:
+            scrcpy = str(matches[0])
+    if not scrcpy:
+        return "scrcpy", "adb"
+    adb = str(Path(scrcpy).parent / "adb.exe")
+    return scrcpy, adb
+
+
+def get_local_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "192.168.137.1"
+
+
+def sanitize_filename(name: str) -> str:
+    base = Path(unquote(name)).name.strip()
+    base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base)
+    return base or f"shared_{int(time.time())}.bin"
+
+
+def unique_dest_path(directory: Path, filename: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    safe = sanitize_filename(filename)
+    target = directory / safe
+    if not target.exists():
+        return target
+    stem, suffix = target.stem, target.suffix
+    counter = 1
+    while True:
+        candidate = directory / f"{stem}_{counter}{suffix}"
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def build_scrcpy_args(
+    scrcpy_exe: str,
+    serial: str | None = None,
+    always_on_top: bool = True,
+    turn_off_screen: bool = False,
+    audio: bool = True,
+    quality: str = "1080p",
+    record_path: str | None = None,
+) -> list[str]:
+    args = [scrcpy_exe]
+    if serial:
+        args.extend(["-s", serial])
+    if always_on_top:
+        args.append("--always-on-top")
+    if turn_off_screen:
+        args.append("-S")
+    if not audio:
+        args.append("--no-audio")
+    if quality == "720p":
+        args.extend(["--max-size=1280", "--video-bit-rate=4M"])
+    elif quality == "1080p":
+        args.extend(["--max-size=1920", "--video-bit-rate=8M"])
+    if record_path:
+        args.extend(["--record", record_path])
+    return args
+
+
+def send_vk(vk_code: int) -> None:
+    if os.name != "nt":
+        return
+    user32 = ctypes.windll.user32
+    user32.keybd_event(vk_code, 0, 0, 0)
+    user32.keybd_event(vk_code, 0, 2, 0)
+
+
+def move_mouse(dx: int, dy: int) -> None:
+    if os.name != "nt":
+        return
+    ctypes.windll.user32.mouse_event(0x0001, int(dx), int(dy), 0, 0)
+
+
+def click_mouse(button: str = "left") -> None:
+    if os.name != "nt":
+        return
+    user32 = ctypes.windll.user32
+    if button == "right":
+        user32.mouse_event(0x0008, 0, 0, 0, 0)
+        user32.mouse_event(0x0010, 0, 0, 0, 0)
+    else:
+        user32.mouse_event(0x0002, 0, 0, 0, 0)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
+
+
+def scroll_mouse(delta: int) -> None:
+    if os.name != "nt":
+        return
+    ctypes.windll.user32.mouse_event(0x0800, 0, 0, int(delta) * 120, 0)
+
+
+def start_discovery_responder(
+    port: int = DISCOVERY_PORT,
+    http_port: int = HTTP_PORT,
+) -> tuple[socket.socket, threading.Event]:
+    stop_event = threading.Event()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("0.0.0.0", port))
+    sock.settimeout(0.5)
+
+    def loop() -> None:
+        hostname = socket.gethostname()
+        while not stop_event.is_set():
+            try:
+                data, addr = sock.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if data.strip() == DISCOVERY_QUERY:
+                payload = json.dumps({
+                    "name": hostname,
+                    "ip": get_local_ip(),
+                    "port": http_port,
+                }).encode("utf-8")
+                try:
+                    sock.sendto(payload, addr)
+                except OSError:
+                    pass
+
+    threading.Thread(target=loop, daemon=True).start()
+    return sock, stop_event
+
+
+def create_control_server(
+    host: str,
+    port: int,
+    on_connect: Callable[[dict[str, Any]], None],
+    on_disconnect: Callable[[], None],
+    on_set_clipboard: Callable[[str], None],
+    on_get_clipboard: Callable[[], str],
+    on_notify: Callable[[str], None],
+    downloads_dir: Path | None = None,
+    shared_files_provider: Callable[[], list[Path]] | None = None,
+    is_mirroring_provider: Callable[[], bool] | None = None,
+) -> ThreadingHTTPServer:
+    dl_dir = downloads_dir or (Path.home() / "Downloads")
+
+    class ControlHandler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/ping":
+                self._send_json(200, {
+                    "status": "ok",
+                    "name": socket.gethostname(),
+                    "ip": get_local_ip(),
+                    "mirroring": is_mirroring_provider() if is_mirroring_provider else False,
+                })
+                return
+
+            if path == "/connect":
+                qs = parse_qs(parsed.query)
+                opts = {
+                    "turn_off_screen": qs.get("turn_off_screen", ["0"])[0] == "1",
+                    "audio": qs.get("audio", ["1"])[0] == "1",
+                    "quality": qs.get("quality", ["1080p"])[0],
+                }
+                on_connect(opts)
+                self._send_json(200, {"status": "connecting", **opts})
+                return
+
+            if path == "/disconnect":
+                on_disconnect()
+                self._send_json(200, {"status": "disconnected"})
+                return
+
+            if path == "/clipboard":
+                self._send_json(200, {"text": on_get_clipboard()})
+                return
+
+            if path == "/files":
+                files = shared_files_provider() if shared_files_provider else []
+                self._send_json(200, {
+                    "files": [{"name": f.name, "size": f.stat().st_size} for f in files if f.exists()]
+                })
+                return
+
+            if path.startswith("/files/"):
+                req_name = unquote(path[len("/files/"):])
+                files = shared_files_provider() if shared_files_provider else []
+                match = next((f for f in files if f.name == req_name and f.exists()), None)
+                if not match:
+                    self._send_json(404, {"error": "File not found"})
+                    return
+                size = match.stat().st_size
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{match.name}"')
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                with match.open("rb") as fh:
+                    while chunk := fh.read(65536):
+                        self.wfile.write(chunk)
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+
+            if path == "/upload":
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                filename = self.headers.get("X-Filename", f"upload_{int(time.time())}.bin")
+                dest = unique_dest_path(dl_dir, filename)
+                remaining = length
+                with dest.open("wb") as fh:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        remaining -= len(chunk)
+                on_notify(f"Received file: {dest.name}")
+                self._send_json(200, {"status": "saved", "filename": dest.name, "path": str(dest)})
+                return
+
+            try:
+                data = self._read_json()
+            except Exception:
+                self._send_json(400, {"error": "Invalid JSON"})
+                return
+
+            if path == "/clipboard":
+                text = str(data.get("text", ""))
+                on_set_clipboard(text)
+                on_notify("Clipboard synced from phone")
+                self._send_json(200, {"status": "synced"})
+                return
+
+            if path == "/media":
+                action = str(data.get("action", ""))
+                vk = VK_MAP.get(action)
+                if not vk:
+                    self._send_json(400, {"error": "Unknown media action"})
+                    return
+                send_vk(vk)
+                self._send_json(200, {"status": "ok", "action": action})
+                return
+
+            if path == "/mouse":
+                dx = int(data.get("dx", 0))
+                dy = int(data.get("dy", 0))
+                if dx or dy:
+                    move_mouse(dx, dy)
+                if "click" in data:
+                    click_mouse(str(data["click"]))
+                if "scroll" in data:
+                    scroll_mouse(int(data["scroll"]))
+                self._send_json(200, {"status": "ok"})
+                return
+
+            if path == "/keyboard":
+                key = data.get("key")
+                text = data.get("text")
+                if key and str(key) in VK_MAP:
+                    send_vk(VK_MAP[str(key)])
+                elif text:
+                    on_set_clipboard(str(text))
+                    if os.name == "nt":
+                        # Ctrl+V paste for fast Unicode text entry
+                        user32 = ctypes.windll.user32
+                        user32.keybd_event(0x11, 0, 0, 0)  # Ctrl down
+                        user32.keybd_event(0x56, 0, 0, 0)  # V down
+                        user32.keybd_event(0x56, 0, 2, 0)  # V up
+                        user32.keybd_event(0x11, 0, 2, 0)  # Ctrl up
+                self._send_json(200, {"status": "ok"})
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    return ThreadingHTTPServer((host, port), ControlHandler)

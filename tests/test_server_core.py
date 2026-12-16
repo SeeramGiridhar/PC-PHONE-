@@ -1,0 +1,173 @@
+import json
+import socket
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from server_core import (
+    DISCOVERY_QUERY,
+    build_scrcpy_args,
+    create_control_server,
+    sanitize_filename,
+    start_discovery_responder,
+    unique_dest_path,
+)
+
+
+class TestServerCore(unittest.TestCase):
+    def test_build_scrcpy_args_720p_screen_off_no_audio(self) -> None:
+        args = build_scrcpy_args(
+            "scrcpy.exe",
+            serial="192.168.1.5:5555",
+            always_on_top=True,
+            turn_off_screen=True,
+            audio=False,
+            quality="720p",
+            record_path="video.mp4",
+        )
+        self.assertEqual(args[0], "scrcpy.exe")
+        self.assertIn("-s", args)
+        self.assertIn("192.168.1.5:5555", args)
+        self.assertIn("--always-on-top", args)
+        self.assertIn("-S", args)
+        self.assertIn("--no-audio", args)
+        self.assertIn("--max-size=1280", args)
+        self.assertIn("--video-bit-rate=4M", args)
+        self.assertIn("--record", args)
+        self.assertIn("video.mp4", args)
+
+    def test_build_scrcpy_args_1080p_defaults(self) -> None:
+        args = build_scrcpy_args("scrcpy.exe", always_on_top=False, audio=True, quality="1080p")
+        self.assertNotIn("--always-on-top", args)
+        self.assertNotIn("-S", args)
+        self.assertNotIn("--no-audio", args)
+        self.assertIn("--max-size=1920", args)
+        self.assertIn("--video-bit-rate=8M", args)
+
+    def test_sanitize_and_unique_dest_path(self) -> None:
+        self.assertEqual(sanitize_filename("../../secret.txt"), "secret.txt")
+        self.assertEqual(sanitize_filename("bad:name*.png"), "bad_name_.png")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            p1 = unique_dest_path(d, "photo.jpg")
+            p1.write_bytes(b"123")
+            p2 = unique_dest_path(d, "photo.jpg")
+            self.assertEqual(p1.name, "photo.jpg")
+            self.assertEqual(p2.name, "photo_1.jpg")
+
+    def test_udp_discovery_responder(self) -> None:
+        sock, stop_ev = start_discovery_responder(port=0, http_port=8765)
+        try:
+            port = sock.getsockname()[1]
+            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            client.settimeout(2.0)
+            client.sendto(DISCOVERY_QUERY, ("127.0.0.1", port))
+            data, _ = client.recvfrom(1024)
+            client.close()
+            info = json.loads(data.decode("utf-8"))
+            self.assertEqual(info["port"], 8765)
+            self.assertIn("ip", info)
+            self.assertIn("name", info)
+        finally:
+            stop_ev.set()
+            sock.close()
+
+    def test_http_control_and_file_transfer(self) -> None:
+        events: list[tuple[str, object]] = []
+        clipboard = {"text": ""}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dl_dir = tmp_path / "downloads"
+            shared_file = tmp_path / "sample.txt"
+            shared_file.write_bytes(b"hello-phone")
+
+            server = create_control_server(
+                host="127.0.0.1",
+                port=0,
+                on_connect=lambda opts: events.append(("connect", opts)),
+                on_disconnect=lambda: events.append(("disconnect", None)),
+                on_set_clipboard=lambda t: clipboard.__setitem__("text", t),
+                on_get_clipboard=lambda: clipboard["text"],
+                on_notify=lambda m: events.append(("notify", m)),
+                downloads_dir=dl_dir,
+                shared_files_provider=lambda: [shared_file],
+                is_mirroring_provider=lambda: True,
+            )
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+
+            try:
+                base = f"http://127.0.0.1:{port}"
+
+                # 1. /ping
+                with urllib.request.urlopen(f"{base}/ping") as r:
+                    ping = json.loads(r.read().decode())
+                    self.assertEqual(ping["status"], "ok")
+                    self.assertTrue(ping["mirroring"])
+
+                # 2. /connect with options
+                with urllib.request.urlopen(f"{base}/connect?turn_off_screen=1&audio=0&quality=720p") as r:
+                    conn = json.loads(r.read().decode())
+                    self.assertTrue(conn["turn_off_screen"])
+                    self.assertFalse(conn["audio"])
+                    self.assertEqual(conn["quality"], "720p")
+                self.assertEqual(events[0][0], "connect")
+
+                # 3. /disconnect
+                with urllib.request.urlopen(f"{base}/disconnect") as r:
+                    self.assertEqual(json.loads(r.read().decode())["status"], "disconnected")
+
+                # 4. /clipboard POST & GET
+                req = urllib.request.Request(
+                    f"{base}/clipboard",
+                    data=json.dumps({"text": "https://example.com"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as r:
+                    self.assertEqual(json.loads(r.read().decode())["status"], "synced")
+                with urllib.request.urlopen(f"{base}/clipboard") as r:
+                    self.assertEqual(json.loads(r.read().decode())["text"], "https://example.com")
+
+                # 5. /upload file (with path traversal attempt)
+                up_req = urllib.request.Request(
+                    f"{base}/upload",
+                    data=b"fast-wifi-bytes",
+                    headers={"X-Filename": "../../test_upload.bin", "Content-Length": "15"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(up_req) as r:
+                    up_res = json.loads(r.read().decode())
+                    self.assertEqual(up_res["filename"], "test_upload.bin")
+                self.assertEqual((dl_dir / "test_upload.bin").read_bytes(), b"fast-wifi-bytes")
+
+                # 6. /files & /files/sample.txt
+                with urllib.request.urlopen(f"{base}/files") as r:
+                    files_res = json.loads(r.read().decode())
+                    self.assertEqual(len(files_res["files"]), 1)
+                with urllib.request.urlopen(f"{base}/files/sample.txt") as r:
+                    self.assertEqual(r.read(), b"hello-phone")
+
+                # 7. /media invalid action returns 400
+                bad_req = urllib.request.Request(
+                    f"{base}/media",
+                    data=json.dumps({"action": "invalid_key"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req)
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

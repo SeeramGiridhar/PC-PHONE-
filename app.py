@@ -1,166 +1,272 @@
 import json
-import os
 import re
-import shutil
-import socket
 import subprocess
 import threading
+import time
 import tkinter as tk
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
+from typing import Any
 
 import qrcode
 from PIL import ImageTk
 
+from server_core import (
+    HTTP_PORT,
+    build_scrcpy_args,
+    create_control_server,
+    find_tools,
+    get_local_ip,
+    start_discovery_responder,
+)
+
 CONFIG_FILE = Path(__file__).parent / "config.json"
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-def find_tools() -> tuple[str, str]:
-    scrcpy = shutil.which("scrcpy")
-    if not scrcpy:
-        pkg_root = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
-        matches = list(pkg_root.glob("Genymobile.scrcpy*/*/scrcpy.exe"))
-        if matches:
-            scrcpy = str(matches[0])
-    if not scrcpy:
-        return "scrcpy", "adb"
-    adb = str(Path(scrcpy).parent / "adb.exe")
-    return scrcpy, adb
-
-
 SCRCPY_EXE, ADB_EXE = find_tools()
 
 
 class PhoneMirrorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Phone Mirror - Realme 9 SE")
-        self.root.geometry("420x610")
+        self.root.title("Phone Mirror Pro")
+        self.root.geometry("460x700")
         self.root.resizable(False, False)
         self.root.configure(bg="#0F172A")
+
+        self.scrcpy_proc: subprocess.Popen[bytes] | None = None
+        self.active_serial: str | None = None
+        self.shared_files: list[Path] = []
+        self.is_recording = False
 
         style = ttk.Style()
         style.theme_use("clam")
 
-        main = tk.Frame(root, bg="#0F172A", padx=20, pady=18)
+        main = tk.Frame(root, bg="#0F172A", padx=18, pady=14)
         main.pack(fill="both", expand=True)
 
+        # Header
         tk.Label(
-            main, text="Phone Mirror", font=("Segoe UI", 16, "bold"),
+            main, text="Phone Mirror Pro", font=("Segoe UI", 16, "bold"),
             fg="#F8FAFC", bg="#0F172A"
         ).pack(anchor="w")
         tk.Label(
-            main, text="Wireless & USB Screen Launcher (scrcpy)",
+            main, text="Fast Wireless Mirroring, File Share & Remote Control",
             font=("Segoe UI", 9), fg="#94A3B8", bg="#0F172A"
-        ).pack(anchor="w", pady=(0, 14))
+        ).pack(anchor="w", pady=(0, 12))
 
-        # One-Click Wireless button
+        # Primary Action Row
+        btn_row = tk.Frame(main, bg="#0F172A")
+        btn_row.pack(fill="x")
         tk.Button(
-            main, text="⚡ One-Click Wireless Connect",
-            font=("Segoe UI", 11, "bold"), bg="#10B981", fg="#FFFFFF",
+            btn_row, text="⚡ One-Click Wireless",
+            font=("Segoe UI", 10, "bold"), bg="#10B981", fg="#FFFFFF",
             activebackground="#059669", activeforeground="#FFFFFF",
-            relief="flat", pady=11, cursor="hand2",
+            relief="flat", pady=10, cursor="hand2",
             command=self.launch_one_click_wireless
-        ).pack(fill="x")
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
-        # Auto / USB button
         tk.Button(
-            main, text="Open Phone Screen (Auto / USB)",
+            btn_row, text="⏹ Disconnect",
+            font=("Segoe UI", 10, "bold"), bg="#EF4444", fg="#FFFFFF",
+            activebackground="#DC2626", activeforeground="#FFFFFF",
+            relief="flat", pady=10, cursor="hand2", width=13,
+            command=self.stop_mirroring
+        ).pack(side="left")
+
+        tk.Button(
+            main, text="🔌 Open Phone Screen (Auto / USB)",
             font=("Segoe UI", 9, "bold"), bg="#2563EB", fg="#FFFFFF",
             activebackground="#1D4ED8", activeforeground="#FFFFFF",
             relief="flat", pady=7, cursor="hand2",
             command=self.launch_auto
-        ).pack(fill="x", pady=(8, 0))
+        ).pack(fill="x", pady=(8, 10))
 
-        # Wireless section
-        card = tk.Frame(main, bg="#1E293B", padx=12, pady=12)
-        card.pack(fill="x", pady=(14, 10))
+        # Options Card
+        opt_card = tk.Frame(main, bg="#1E293B", padx=12, pady=10)
+        opt_card.pack(fill="x", pady=(0, 10))
+
+        self.on_top_var = tk.BooleanVar(value=True)
+        self.screen_off_var = tk.BooleanVar(value=False)
+        self.audio_var = tk.BooleanVar(value=True)
+        self.quality_var = tk.StringVar(value="1080p")
+
+        chk_row1 = tk.Frame(opt_card, bg="#1E293B")
+        chk_row1.pack(fill="x")
+        tk.Checkbutton(
+            chk_row1, text="Always on top", variable=self.on_top_var,
+            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
+            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
+        ).pack(side="left")
+        tk.Checkbutton(
+            chk_row1, text="Turn off phone screen (-S)", variable=self.screen_off_var,
+            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
+            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
+        ).pack(side="left", padx=(12, 0))
+
+        chk_row2 = tk.Frame(opt_card, bg="#1E293B")
+        chk_row2.pack(fill="x", pady=(4, 0))
+        tk.Checkbutton(
+            chk_row2, text="Forward audio", variable=self.audio_var,
+            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
+            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
+        ).pack(side="left")
+
+        tk.Label(chk_row2, text="Quality:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left", padx=(18, 6))
+        ttk.Combobox(
+            chk_row2, textvariable=self.quality_var, values=["720p", "1080p"],
+            state="readonly", width=8
+        ).pack(side="left")
+
+        # Quick Tools Row (Screenshot, Record, Send File)
+        tools_row = tk.Frame(main, bg="#0F172A")
+        tools_row.pack(fill="x", pady=(0, 10))
+        tk.Button(
+            tools_row, text="📸 Screenshot",
+            font=("Segoe UI", 9, "bold"), bg="#334155", fg="#F8FAFC",
+            activebackground="#475569", relief="flat", pady=7, cursor="hand2",
+            command=self.take_screenshot
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        self.record_btn = tk.Button(
+            tools_row, text="🎥 Record Screen",
+            font=("Segoe UI", 9, "bold"), bg="#334155", fg="#F8FAFC",
+            activebackground="#475569", relief="flat", pady=7, cursor="hand2",
+            command=self.toggle_record
+        )
+        self.record_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        tk.Button(
+            tools_row, text="📤 Send File",
+            font=("Segoe UI", 9, "bold"), bg="#334155", fg="#F8FAFC",
+            activebackground="#475569", relief="flat", pady=7, cursor="hand2",
+            command=self.send_file_to_phone
+        ).pack(side="left", fill="x", expand=True)
+
+        # Manual Wireless Debugging
+        card = tk.Frame(main, bg="#1E293B", padx=12, pady=10)
+        card.pack(fill="x", pady=(0, 10))
 
         tk.Label(
-            card, text="Wireless Debugging", font=("Segoe UI", 10, "bold"),
+            card, text="Manual Wireless Debugging (Optional)", font=("Segoe UI", 9, "bold"),
             fg="#E2E8F0", bg="#1E293B"
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(anchor="w", pady=(0, 6))
 
         row = tk.Frame(card, bg="#1E293B")
         row.pack(fill="x")
-
         tk.Label(row, text="IP:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left")
         self.ip_var = tk.StringVar(value="192.168.137.165")
         tk.Entry(
-            row, textvariable=self.ip_var, width=16, bg="#0F172A", fg="#F8FAFC",
-            insertbackground="#F8FAFC", relief="flat", font=("Segoe UI", 10)
-        ).pack(side="left", padx=(6, 10), ipady=4)
+            row, textvariable=self.ip_var, width=15, bg="#0F172A", fg="#F8FAFC",
+            insertbackground="#F8FAFC", relief="flat", font=("Segoe UI", 9)
+        ).pack(side="left", padx=(6, 8), ipady=3)
 
         tk.Label(row, text="Port:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left")
         self.port_var = tk.StringVar()
         tk.Entry(
-            row, textvariable=self.port_var, width=8, bg="#0F172A", fg="#F8FAFC",
-            insertbackground="#F8FAFC", relief="flat", font=("Segoe UI", 10)
-        ).pack(side="left", padx=(6, 0), ipady=4)
+            row, textvariable=self.port_var, width=7, bg="#0F172A", fg="#F8FAFC",
+            insertbackground="#F8FAFC", relief="flat", font=("Segoe UI", 9)
+        ).pack(side="left", padx=(6, 8), ipady=3)
 
         tk.Button(
-            card, text="Connect & Mirror Wirelessly",
-            font=("Segoe UI", 10, "bold"), bg="#10B981", fg="#FFFFFF",
-            activebackground="#059669", activeforeground="#FFFFFF",
-            relief="flat", pady=8, cursor="hand2",
-            command=self.launch_wireless
-        ).pack(fill="x", pady=(12, 0))
+            row, text="Connect", font=("Segoe UI", 9, "bold"),
+            bg="#0EA5E9", fg="#FFFFFF", relief="flat", padx=10, pady=3,
+            cursor="hand2", command=self.launch_wireless
+        ).pack(side="left", fill="x", expand=True)
 
-        self.on_top_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            main, text="Keep phone window always on top",
-            variable=self.on_top_var, fg="#CBD5E1", bg="#0F172A",
-            selectcolor="#1E293B", activebackground="#0F172A", activeforeground="#CBD5E1",
-            font=("Segoe UI", 9)
-        ).pack(anchor="w", pady=(2, 8))
-
-        self.status_var = tk.StringVar(value="Ready")
-        tk.Label(
-            main, textvariable=self.status_var, fg="#38BDF8",
-            bg="#0F172A", font=("Segoe UI", 9)
-        ).pack(anchor="w")
-
-        # QR Code section for Phone Mirror Remote APK
+        # QR Code Card
         qr_frame = tk.Frame(main, bg="#1E293B", padx=10, pady=10)
-        qr_frame.pack(fill="x", pady=(10, 0))
-        local_ip = self._get_local_ip()
-        qr_url = f"http://{local_ip}:8765/connect"
-        qr_img = qrcode.make(qr_url).resize((130, 130))
+        qr_frame.pack(fill="x", pady=(0, 10))
+        local_ip = get_local_ip()
+        qr_url = f"http://{local_ip}:{HTTP_PORT}/connect"
+        qr_img = qrcode.make(qr_url).resize((120, 120))
         self.qr_photo = ImageTk.PhotoImage(qr_img)
         tk.Label(qr_frame, image=self.qr_photo, bg="#1E293B").pack(side="left")
+
         qr_info = tk.Frame(qr_frame, bg="#1E293B", padx=12)
         qr_info.pack(side="left", fill="both", expand=True)
         tk.Label(
-            qr_info, text="Scan with Phone App", font=("Segoe UI", 10, "bold"),
+            qr_info, text="Auto-Discover / QR Connect", font=("Segoe UI", 10, "bold"),
             fg="#F8FAFC", bg="#1E293B"
         ).pack(anchor="w")
         tk.Label(
-            qr_info, text=f"IP: {local_ip}\nPort: 8765\n\nOpen Phone Mirror Remote\nand tap 'Scan QR on Laptop'",
+            qr_info,
+            text=f"IP: {local_ip} | Port: {HTTP_PORT}\n\nOpen Phone Mirror Remote:\n• Auto-detects laptop on Wi-Fi\n• Or tap 'Scan QR on Laptop'",
             font=("Segoe UI", 8), fg="#94A3B8", bg="#1E293B", justify="left"
         ).pack(anchor="w", pady=(4, 0))
 
-        self._start_trigger_server()
+        # Status bar
+        self.status_var = tk.StringVar(value="Ready (Auto-discovery active)")
+        tk.Label(
+            main, textvariable=self.status_var, fg="#38BDF8",
+            bg="#0F172A", font=("Segoe UI", 9), wraplength=420, justify="left"
+        ).pack(anchor="w")
+
+        self._start_background_services()
 
     def set_status(self, msg: str) -> None:
         self.root.after(0, lambda: self.status_var.set(msg))
 
+    def _set_clipboard(self, text: str) -> None:
+        def apply() -> None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update()
+        self.root.after(0, apply)
+
+    def _get_clipboard(self) -> str:
+        result: list[str] = [""]
+        done = threading.Event()
+
+        def read() -> None:
+            try:
+                result[0] = self.root.clipboard_get()
+            except tk.TclError:
+                result[0] = ""
+            finally:
+                done.set()
+
+        self.root.after(0, read)
+        done.wait(timeout=1.0)
+        return result[0]
+
+    def _is_mirroring(self) -> bool:
+        return self.scrcpy_proc is not None and self.scrcpy_proc.poll() is None
+
+    def stop_mirroring(self) -> None:
+        if self._is_mirroring() and self.scrcpy_proc is not None:
+            self.scrcpy_proc.terminate()
+            self.scrcpy_proc = None
+        self.is_recording = False
+        self.root.after(0, lambda: self.record_btn.config(text="🎥 Record Screen", bg="#334155"))
+        self.set_status("Mirroring disconnected")
+
+    def _start_scrcpy(self, serial: str | None = None, record_path: str | None = None) -> None:
+        if self._is_mirroring() and self.scrcpy_proc is not None:
+            self.scrcpy_proc.terminate()
+        self.active_serial = serial
+        args = build_scrcpy_args(
+            SCRCPY_EXE,
+            serial=serial,
+            always_on_top=self.on_top_var.get(),
+            turn_off_screen=self.screen_off_var.get(),
+            audio=self.audio_var.get(),
+            quality=self.quality_var.get(),
+            record_path=record_path,
+        )
+        self.scrcpy_proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
     def launch_auto(self) -> None:
         def run() -> None:
             self.set_status("Launching scrcpy...")
-            args = [SCRCPY_EXE]
-            if self.on_top_var.get():
-                args.append("--always-on-top")
-            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
-            self.set_status("Phone mirror started (check window)")
-            _, err = proc.communicate()
-            if proc.returncode not in (0, None):
-                err_txt = err.decode(errors="ignore").strip().splitlines()
-                msg = err_txt[-1] if err_txt else "No device found"
-                self.set_status(f"Stopped: {msg}")
-            else:
-                self.set_status("Ready")
+            self._start_scrcpy()
+            self.set_status("Phone mirror started")
+            if self.scrcpy_proc:
+                _, err = self.scrcpy_proc.communicate()
+                if self.scrcpy_proc.returncode not in (0, None):
+                    err_txt = err.decode(errors="ignore").strip().splitlines()
+                    msg = err_txt[-1] if err_txt else "No device found"
+                    self.set_status(f"Stopped: {msg}")
+                else:
+                    self.set_status("Ready")
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -170,19 +276,17 @@ class PhoneMirrorApp:
         if not ip or not port:
             messagebox.showwarning("Missing Info", "Please enter both IP and Wireless Debugging Port.")
             return
-
         target = f"{ip}:{port}"
 
         def run() -> None:
             self.set_status(f"Connecting to {target}...")
-            res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
+            res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
             out = (res.stdout + res.stderr).strip()
             if "connected" not in out.lower():
                 self.set_status(f"Failed: {out or 'Check IP/Port'}")
                 return
-
-            self.set_status(f"Mirroring {target}...")
             self._save_config(ip, port)
+            self.set_status(f"Mirroring {target}...")
             self._start_scrcpy(target)
 
         threading.Thread(target=run, daemon=True).start()
@@ -193,20 +297,17 @@ class PhoneMirrorApp:
         except OSError:
             pass
 
-    def _start_scrcpy(self, serial: str) -> None:
-        args = [SCRCPY_EXE, "-s", serial]
-        if self.on_top_var.get():
-            args.append("--always-on-top")
-        subprocess.Popen(args, creationflags=NO_WINDOW)
-
-    def launch_one_click_wireless(self, phone_ip: str = "") -> None:
-        if phone_ip:
-            self.root.after(0, lambda: self.ip_var.set(phone_ip))
+    def launch_one_click_wireless(self, opts: dict[str, Any] | None = None) -> None:
+        if opts:
+            self.root.after(0, lambda: (
+                self.screen_off_var.set(bool(opts.get("turn_off_screen", False))),
+                self.audio_var.set(bool(opts.get("audio", True))),
+                self.quality_var.set(str(opts.get("quality", "1080p"))),
+            ))
 
         def run() -> None:
-            # 1. Check already-connected wireless devices
             self.set_status("Checking connected devices...")
-            devs = subprocess.run([ADB_EXE, "devices"], capture_output=True, text=True, creationflags=NO_WINDOW).stdout
+            devs = subprocess.run([ADB_EXE, "devices"], capture_output=True, text=True).stdout
             for line in devs.splitlines()[1:]:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] == "device" and (":" in parts[0] or "._adb-tls-connect." in parts[0]):
@@ -214,15 +315,14 @@ class PhoneMirrorApp:
                     self._start_scrcpy(parts[0])
                     return
 
-            # 2. Try mDNS auto-discovery (Android 11+ Wireless Debugging)
             self.set_status("Scanning Wi-Fi for phone (mDNS)...")
-            mdns = subprocess.run([ADB_EXE, "mdns", "services"], capture_output=True, text=True, creationflags=NO_WINDOW).stdout
+            mdns = subprocess.run([ADB_EXE, "mdns", "services"], capture_output=True, text=True).stdout
             for line in mdns.splitlines():
                 if "_adb-tls-connect._tcp" in line:
                     m = re.search(r"(\d+\.\d+\.\d+\.\d+:\d+)", line)
                     if m:
                         target = m.group(1)
-                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
+                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
                         if "connected" in (res.stdout + res.stderr).lower():
                             ip, port = target.split(":", 1)
                             self.root.after(0, lambda: (self.ip_var.set(ip), self.port_var.set(port)))
@@ -231,29 +331,17 @@ class PhoneMirrorApp:
                             self._start_scrcpy(target)
                             return
 
-            # 3. Try direct port 5555 on phone_ip if received from phone app
-            if phone_ip:
-                target = f"{phone_ip}:5555"
-                res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
-                if "connected" in (res.stdout + res.stderr).lower():
-                    self.root.after(0, lambda: self.port_var.set("5555"))
-                    self._save_config(phone_ip, "5555")
-                    self.set_status(f"Mirroring {target}...")
-                    self._start_scrcpy(target)
-                    return
-
-            # 4. If USB is connected, switch it to wireless tcpip 5555 automatically
             for line in devs.splitlines()[1:]:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] == "device" and ":" not in parts[0]:
                     self.set_status("USB found! Enabling wireless mode...")
-                    subprocess.run([ADB_EXE, "-s", parts[0], "tcpip", "5555"], capture_output=True, text=True, creationflags=NO_WINDOW)
-                    ip_out = subprocess.run([ADB_EXE, "-s", parts[0], "shell", "ip", "route"], capture_output=True, text=True, creationflags=NO_WINDOW).stdout
+                    subprocess.run([ADB_EXE, "-s", parts[0], "tcpip", "5555"], capture_output=True, text=True)
+                    ip_out = subprocess.run([ADB_EXE, "-s", parts[0], "shell", "ip", "route"], capture_output=True, text=True).stdout
                     m = re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", ip_out)
                     if m:
                         ip = m.group(1)
                         target = f"{ip}:5555"
-                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
+                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
                         if "connected" in (res.stdout + res.stderr).lower():
                             self.root.after(0, lambda: (self.ip_var.set(ip), self.port_var.set("5555")))
                             self._save_config(ip, "5555")
@@ -261,7 +349,6 @@ class PhoneMirrorApp:
                             self._start_scrcpy(target)
                             return
 
-            # 4. Fallback to last saved IP:Port
             if CONFIG_FILE.exists():
                 try:
                     cfg = json.loads(CONFIG_FILE.read_text())
@@ -269,7 +356,7 @@ class PhoneMirrorApp:
                     if ip and port:
                         target = f"{ip}:{port}"
                         self.set_status(f"Trying last saved {target}...")
-                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True, creationflags=NO_WINDOW)
+                        res = subprocess.run([ADB_EXE, "connect", target], capture_output=True, text=True)
                         if "connected" in (res.stdout + res.stderr).lower():
                             self.set_status(f"Mirroring {target}...")
                             self._start_scrcpy(target)
@@ -281,43 +368,84 @@ class PhoneMirrorApp:
 
         threading.Thread(target=run, daemon=True).start()
 
-    def _get_local_ip(self) -> str:
+    def take_screenshot(self) -> None:
+        def run() -> None:
+            pics = Path.home() / "Pictures"
+            pics.mkdir(parents=True, exist_ok=True)
+            out_file = pics / f"PhoneMirror_{int(time.time())}.png"
+            cmd = [ADB_EXE]
+            if self.active_serial:
+                cmd.extend(["-s", self.active_serial])
+            cmd.extend(["exec-out", "screencap", "-p"])
+            self.set_status("Taking screenshot...")
+            res = subprocess.run(cmd, capture_output=True)
+            if res.returncode == 0 and res.stdout:
+                out_file.write_bytes(res.stdout)
+                self.set_status(f"Screenshot saved: {out_file.name}")
+            else:
+                self.set_status("Screenshot failed: connect phone first.")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def toggle_record(self) -> None:
+        if self.is_recording:
+            self.stop_mirroring()
+            self.set_status("Recording saved to Videos folder.")
+            return
+
+        vids = Path.home() / "Videos"
+        vids.mkdir(parents=True, exist_ok=True)
+        rec_file = vids / f"PhoneMirror_{int(time.time())}.mp4"
+        self.is_recording = True
+        self.record_btn.config(text="⏹ Stop Recording", bg="#DC2626")
+        self.set_status(f"Recording to {rec_file.name}...")
+        threading.Thread(
+            target=lambda: self._start_scrcpy(self.active_serial, str(rec_file)),
+            daemon=True,
+        ).start()
+
+    def send_file_to_phone(self) -> None:
+        file_path = filedialog.askopenfilename(title="Select file to send to phone")
+        if not file_path:
+            return
+        p = Path(file_path)
+        if p not in self.shared_files:
+            self.shared_files.append(p)
+
+        def run() -> None:
+            cmd = [ADB_EXE]
+            if self.active_serial:
+                cmd.extend(["-s", self.active_serial])
+            cmd.extend(["push", str(p), "/sdcard/Download/"])
+            self.set_status(f"Sending {p.name} to phone...")
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0:
+                self.set_status(f"Sent {p.name} to phone Downloads!")
+            else:
+                self.set_status(f"Hosted {p.name} for Wi-Fi download in phone app.")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _start_background_services(self) -> None:
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            s.close()
-            return ip
+            start_discovery_responder(http_port=HTTP_PORT)
         except OSError:
-            return "192.168.137.1"
-
-    def _start_trigger_server(self) -> None:
-        app = self
-
-        class TriggerHandler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                if self.path.startswith("/connect"):
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(b'{"status":"connecting"}')
-                    client_ip = self.client_address[0]
-                    app.root.after(0, lambda: app.launch_one_click_wireless(client_ip))
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        def serve() -> None:
-            try:
-                server = HTTPServer(("0.0.0.0", 8765), TriggerHandler)
-                server.serve_forever()
-            except OSError:
-                pass
-
-        threading.Thread(target=serve, daemon=True).start()
+            pass
+        try:
+            server = create_control_server(
+                host="0.0.0.0",
+                port=HTTP_PORT,
+                on_connect=self.launch_one_click_wireless,
+                on_disconnect=self.stop_mirroring,
+                on_set_clipboard=self._set_clipboard,
+                on_get_clipboard=self._get_clipboard,
+                on_notify=self.set_status,
+                shared_files_provider=lambda: self.shared_files,
+                is_mirroring_provider=self._is_mirroring,
+            )
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        except OSError:
+            self.set_status(f"Port {HTTP_PORT} busy; remote listener disabled.")
 
 
 if __name__ == "__main__":

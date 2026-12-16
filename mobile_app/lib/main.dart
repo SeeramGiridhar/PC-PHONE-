@@ -1,10 +1,15 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:open_filex/open_filex.dart';
 
 const int currentBuild = int.fromEnvironment('APP_BUILD', defaultValue: 0);
+const int httpPort = 8765;
+const int discoveryPort = 8766;
 
 void main() {
   runApp(const PhoneMirrorRemoteApp());
@@ -16,38 +21,99 @@ class PhoneMirrorRemoteApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Phone Mirror Remote',
+      title: 'Phone Mirror Pro',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF0F172A),
+        colorScheme: const ColorScheme.dark(
+          primary: Color(0xFF10B981),
+          secondary: Color(0xFF38BDF8),
+        ),
       ),
-      home: const HomeScreen(),
+      home: const MainShell(),
     );
   }
 }
 
-class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+class MainShell extends StatefulWidget {
+  const MainShell({super.key});
 
   @override
-  State<HomeScreen> createState() => _HomeScreenState();
+  State<MainShell> createState() => _MainShellState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
-  final TextEditingController _ipController =
-      TextEditingController(text: '192.168.137.1');
-  String _status = 'Ready. Scan QR on laptop or tap Connect.';
+class _MainShellState extends State<MainShell> {
+  final TextEditingController _ipController = TextEditingController(text: '192.168.137.1');
+  final TextEditingController _kbController = TextEditingController();
+
+  int _tabIndex = 0;
+  String _status = 'Searching for laptop on Wi-Fi...';
+  String _laptopName = '';
   bool _loading = false;
+  bool _turnOffScreen = false;
+  bool _audio = true;
+  String _quality = '1080p';
+  List<Map<String, dynamic>> _laptopFiles = [];
+
+  DateTime _lastMouseSent = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
   void initState() {
     super.initState();
+    _autoDiscoverLaptop();
     _checkForUpdate();
+  }
+
+  String get _baseUrl => 'http://${_ipController.text.trim()}:$httpPort';
+
+  Future<void> _autoDiscoverLaptop() async {
+    setState(() => _status = 'Scanning Wi-Fi for laptop...');
+    RawDatagramSocket? socket;
+    try {
+      socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      socket.broadcastEnabled = true;
+      final query = utf8.encode('DISCOVER_PHONE_MIRROR');
+      socket.send(query, InternetAddress('255.255.255.255'), discoveryPort);
+
+      final completer = Completer<void>();
+      late StreamSubscription<RawSocketEvent> sub;
+      sub = socket.listen((event) {
+        if (event == RawSocketEvent.read) {
+          final dg = socket?.receive();
+          if (dg != null) {
+            try {
+              final info = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
+              final ip = info['ip'] as String?;
+              final name = info['name'] as String? ?? 'Laptop';
+              if (ip != null && ip.isNotEmpty && mounted) {
+                setState(() {
+                  _ipController.text = ip;
+                  _laptopName = name;
+                  _status = 'Found $name ($ip)! Ready to connect.';
+                });
+                if (!completer.isCompleted) completer.complete();
+              }
+            } catch (_) {}
+          }
+        }
+      });
+
+      await completer.future.timeout(const Duration(seconds: 2), onTimeout: () {
+        if (mounted && _laptopName.isEmpty) {
+          setState(() => _status = 'Auto-find timed out. Enter IP or Scan QR.');
+        }
+      });
+      await sub.cancel();
+    } catch (_) {
+      if (mounted) setState(() => _status = 'Ready. Enter IP or Scan QR.');
+    } finally {
+      socket?.close();
+    }
   }
 
   Future<void> _checkForUpdate() async {
     try {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
       final req = await client.getUrl(
         Uri.parse('https://api.github.com/repos/SeeramGiridhar/PC-PHONE-/releases/latest'),
       );
@@ -78,41 +144,60 @@ class _HomeScreenState extends State<HomeScreen> {
         }
       }
       client.close();
-    } catch (_) {
-      // Ignore update errors when offline or on hotspot without internet
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> _getJson(String path) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    try {
+      final req = await client.getUrl(Uri.parse('$_baseUrl$path'));
+      final res = await req.close();
+      final body = await res.transform(utf8.decoder).join();
+      if (res.statusCode == 200) {
+        return jsonDecode(body) as Map<String, dynamic>;
+      }
+    } finally {
+      client.close();
+    }
+    return null;
+  }
+
+  Future<void> _postJson(String path, Map<String, dynamic> payload) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    try {
+      final req = await client.postUrl(Uri.parse('$_baseUrl$path'));
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(payload));
+      await req.close();
+    } finally {
+      client.close();
     }
   }
 
-  Future<void> _connectUrl(String url) async {
+  Future<void> _connectMirror() async {
     setState(() {
       _loading = true;
-      _status = 'Connecting to $url...';
+      _status = 'Connecting wirelessly...';
     });
-
     try {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
-      final req = await client.getUrl(Uri.parse(url));
-      final res = await req.close();
-      if (res.statusCode == 200) {
-        setState(() => _status = 'Connected! Check your laptop screen.');
-      } else {
-        setState(() => _status = 'Laptop responded with status ${res.statusCode}.');
-      }
-      client.close();
+      final off = _turnOffScreen ? '1' : '0';
+      final aud = _audio ? '1' : '0';
+      final res = await _getJson('/connect?turn_off_screen=$off&audio=$aud&quality=$_quality');
+      setState(() => _status = res != null ? 'Mirroring started on laptop!' : 'Laptop did not respond.');
     } catch (e) {
-      setState(() => _status = 'Could not reach laptop ($e). Make sure Phone Mirror is open on laptop.');
+      setState(() => _status = 'Connection failed: $e');
     } finally {
       setState(() => _loading = false);
     }
   }
 
-  Future<void> _connectToLaptop() async {
-    final ip = _ipController.text.trim();
-    if (ip.isEmpty) {
-      setState(() => _status = 'Please enter your laptop IP address.');
-      return;
+  Future<void> _disconnectMirror() async {
+    try {
+      await _getJson('/disconnect');
+      setState(() => _status = 'Mirroring stopped.');
+    } catch (e) {
+      setState(() => _status = 'Disconnect failed: $e');
     }
-    await _connectUrl('http://$ip:8765/connect');
   }
 
   Future<void> _scanQr() async {
@@ -125,82 +210,411 @@ class _HomeScreenState extends State<HomeScreen> {
       if (uri != null && uri.host.isNotEmpty) {
         _ipController.text = uri.host;
       }
-      await _connectUrl(scanned);
+      await _connectMirror();
     }
+  }
+
+  Future<void> _sendFileToLaptop() async {
+    final picked = await FilePicker.platform.pickFiles();
+    if (picked == null || picked.files.single.path == null) return;
+    final file = File(picked.files.single.path!);
+    final name = picked.files.single.name;
+    final length = await file.length();
+
+    setState(() {
+      _loading = true;
+      _status = 'Sending $name (${(length / (1024 * 1024)).toStringAsFixed(1)} MB)...';
+    });
+
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final req = await client.postUrl(Uri.parse('$_baseUrl/upload'));
+      req.headers.set('X-Filename', Uri.encodeComponent(name));
+      req.headers.set('Content-Length', length.toString());
+      await req.addStream(file.openRead());
+      final res = await req.close();
+      setState(() => _status = res.statusCode == 200 ? 'Sent $name to laptop Downloads!' : 'Upload failed.');
+    } catch (e) {
+      setState(() => _status = 'Upload error: $e');
+    } finally {
+      client.close();
+      setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _refreshLaptopFiles() async {
+    try {
+      final res = await _getJson('/files');
+      final list = (res?['files'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+      setState(() {
+        _laptopFiles = list;
+        _status = list.isEmpty ? 'No files shared from laptop yet.' : 'Found ${list.length} shared file(s).';
+      });
+    } catch (e) {
+      setState(() => _status = 'Could not load laptop files: $e');
+    }
+  }
+
+  Future<void> _downloadLaptopFile(String name) async {
+    setState(() => _status = 'Downloading $name...');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final req = await client.getUrl(Uri.parse('$_baseUrl/files/${Uri.encodeComponent(name)}'));
+      final res = await req.close();
+      final outFile = File('${Directory.systemTemp.path}/$name');
+      await res.pipe(outFile.openWrite());
+      setState(() => _status = 'Downloaded $name! Opening...');
+      await OpenFilex.open(outFile.path);
+    } catch (e) {
+      setState(() => _status = 'Download error: $e');
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<void> _sendClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text ?? '';
+    if (text.isEmpty) {
+      setState(() => _status = 'Phone clipboard is empty.');
+      return;
+    }
+    try {
+      await _postJson('/clipboard', {'text': text});
+      setState(() => _status = 'Clipboard sent to laptop!');
+    } catch (e) {
+      setState(() => _status = 'Clipboard error: $e');
+    }
+  }
+
+  Future<void> _pullClipboard() async {
+    try {
+      final res = await _getJson('/clipboard');
+      final text = res?['text'] as String? ?? '';
+      if (text.isNotEmpty) {
+        await Clipboard.setData(ClipboardData(text: text));
+        setState(() => _status = 'Laptop clipboard copied to phone!');
+      } else {
+        setState(() => _status = 'Laptop clipboard is empty.');
+      }
+    } catch (e) {
+      setState(() => _status = 'Clipboard error: $e');
+    }
+  }
+
+  Future<void> _sendMedia(String action) async {
+    try {
+      await _postJson('/media', {'action': action});
+    } catch (_) {}
+  }
+
+  void _sendMouseMove(Offset delta) {
+    final now = DateTime.now();
+    if (now.difference(_lastMouseSent).inMilliseconds < 25) return;
+    _lastMouseSent = now;
+    _postJson('/mouse', {'dx': (delta.dx * 1.8).round(), 'dy': (delta.dy * 1.8).round()}).catchError((_) {});
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0F172A),
+        elevation: 0,
+        title: const Text('Phone Mirror Pro', style: TextStyle(fontWeight: FontWeight.bold)),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.radar),
+            tooltip: 'Auto-Find Laptop',
+            onPressed: _autoDiscoverLaptop,
+          ),
+          IconButton(
+            icon: const Icon(Icons.qr_code_scanner),
+            tooltip: 'Scan QR',
+            onPressed: _scanQr,
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1E293B),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(_status, style: const TextStyle(fontSize: 12, color: Color(0xFF38BDF8))),
+          ),
+          Expanded(
+            child: IndexedStack(
+              index: _tabIndex,
+              children: [
+                _buildConnectTab(),
+                _buildShareTab(),
+                _buildRemoteTab(),
+              ],
+            ),
+          ),
+        ],
+      ),
+      bottomNavigationBar: BottomNavigationBar(
+        backgroundColor: const Color(0xFF1E293B),
+        selectedItemColor: const Color(0xFF10B981),
+        unselectedItemColor: const Color(0xFF94A3B8),
+        currentIndex: _tabIndex,
+        onTap: (i) => setState(() => _tabIndex = i),
+        items: const [
+          BottomNavigationBarItem(icon: Icon(Icons.cast_connected), label: 'Mirror'),
+          BottomNavigationBarItem(icon: Icon(Icons.swap_horiz), label: 'Share & Sync'),
+          BottomNavigationBarItem(icon: Icon(Icons.touch_app), label: 'Remote'),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConnectTab() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        TextField(
+          controller: _ipController,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(
+            labelText: _laptopName.isNotEmpty ? 'Laptop IP ($_laptopName)' : 'Laptop IP Address',
+            filled: true,
+            fillColor: const Color(0xFF1E293B),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide.none),
+            suffixIcon: IconButton(icon: const Icon(Icons.refresh), onPressed: _autoDiscoverLaptop),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          color: const Color(0xFF1E293B),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Text(
-                'Phone Mirror Remote',
-                style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold, color: Color(0xFFF8FAFC)),
+              SwitchListTile(
+                title: const Text('Turn off phone screen'),
+                subtitle: const Text('Saves battery while mirroring', style: TextStyle(fontSize: 12)),
+                value: _turnOffScreen,
+                onChanged: (v) => setState(() => _turnOffScreen = v),
               ),
-              const SizedBox(height: 6),
-              const Text(
-                'Scan QR on laptop or tap Connect',
-                style: TextStyle(fontSize: 14, color: Color(0xFF94A3B8)),
+              SwitchListTile(
+                title: const Text('Forward phone audio'),
+                subtitle: const Text('Play phone audio on laptop', style: TextStyle(fontSize: 12)),
+                value: _audio,
+                onChanged: (v) => setState(() => _audio = v),
               ),
-              const SizedBox(height: 24),
-              ElevatedButton.icon(
-                onPressed: _loading ? null : _scanQr,
-                icon: const Icon(Icons.qr_code_scanner),
-                label: const Text(
-                  'Scan QR on Laptop',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ListTile(
+                title: const Text('Video Quality'),
+                trailing: SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: '720p', label: Text('720p')),
+                    ButtonSegment(value: '1080p', label: Text('1080p')),
+                  ],
+                  selected: {_quality},
+                  onSelectionChanged: (s) => setState(() => _quality = s.first),
                 ),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF2563EB),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 16),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                ),
-              ),
-              const SizedBox(height: 18),
-              TextField(
-                controller: _ipController,
-                keyboardType: TextInputType.number,
-                style: const TextStyle(color: Color(0xFFF8FAFC)),
-                decoration: InputDecoration(
-                  labelText: 'Laptop IP Address',
-                  labelStyle: const TextStyle(color: Color(0xFFCBD5E1)),
-                  filled: true,
-                  fillColor: const Color(0xFF1E293B),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    borderSide: BorderSide.none,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-              ElevatedButton(
-                onPressed: _loading ? null : _connectToLaptop,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF10B981),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 16),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                ),
-                child: Text(
-                  _loading ? 'Connecting...' : '⚡ Connect to Laptop',
-                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                ),
-              ),
-              const SizedBox(height: 20),
-              Text(
-                _status,
-                style: const TextStyle(fontSize: 13, color: Color(0xFF38BDF8)),
               ),
             ],
           ),
         ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _loading ? null : _connectMirror,
+                icon: const Icon(Icons.bolt),
+                label: const Text('Connect', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF10B981),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 15),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            ElevatedButton.icon(
+              onPressed: _disconnectMirror,
+              icon: const Icon(Icons.stop),
+              label: const Text('Stop', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFEF4444),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 18),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildShareTab() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        ElevatedButton.icon(
+          onPressed: _loading ? null : _sendFileToLaptop,
+          icon: const Icon(Icons.upload_file),
+          label: const Text('Send File to Laptop (Wi-Fi)', style: TextStyle(fontWeight: FontWeight.bold)),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF2563EB),
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(vertical: 15),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _sendClipboard,
+                icon: const Icon(Icons.content_paste_go),
+                label: const Text('Send Clipboard'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF1E293B),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _pullClipboard,
+                icon: const Icon(Icons.content_copy),
+                label: const Text('Get Clipboard'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF1E293B),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text('Files from Laptop', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            TextButton.icon(
+              onPressed: _refreshLaptopFiles,
+              icon: const Icon(Icons.refresh, size: 18),
+              label: const Text('Refresh'),
+            ),
+          ],
+        ),
+        ..._laptopFiles.map((f) => Card(
+              color: const Color(0xFF1E293B),
+              child: ListTile(
+                title: Text(f['name'] as String? ?? ''),
+                subtitle: Text('${((f['size'] as int? ?? 0) / 1024).toStringAsFixed(1)} KB'),
+                trailing: IconButton(
+                  icon: const Icon(Icons.download, color: Color(0xFF10B981)),
+                  onPressed: () => _downloadLaptopFile(f['name'] as String),
+                ),
+              ),
+            )),
+      ],
+    );
+  }
+
+  Widget _buildRemoteTab() {
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        children: [
+          // Media Controls
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              IconButton(icon: const Icon(Icons.skip_previous), onPressed: () => _sendMedia('prev')),
+              IconButton(icon: const Icon(Icons.play_arrow, size: 32, color: Color(0xFF10B981)), onPressed: () => _sendMedia('play_pause')),
+              IconButton(icon: const Icon(Icons.skip_next), onPressed: () => _sendMedia('next')),
+              IconButton(icon: const Icon(Icons.volume_down), onPressed: () => _sendMedia('vol_down')),
+              IconButton(icon: const Icon(Icons.volume_off), onPressed: () => _sendMedia('mute')),
+              IconButton(icon: const Icon(Icons.volume_up), onPressed: () => _sendMedia('vol_up')),
+            ],
+          ),
+          const SizedBox(height: 8),
+          // Keyboard Input
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _kbController,
+                  decoration: InputDecoration(
+                    hintText: 'Type text to send to laptop...',
+                    filled: true,
+                    fillColor: const Color(0xFF1E293B),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide.none),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: () async {
+                  final txt = _kbController.text;
+                  if (txt.isEmpty) return;
+                  await _postJson('/keyboard', {'text': txt});
+                  _kbController.clear();
+                },
+                child: const Text('Send'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          // Wireless Touchpad
+          Expanded(
+            child: GestureDetector(
+              onPanUpdate: (d) => _sendMouseMove(d.delta),
+              onTap: () => _postJson('/mouse', {'click': 'left'}).catchError((_) {}),
+              onDoubleTap: () => _postJson('/mouse', {'click': 'right'}).catchError((_) {}),
+              child: Container(
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1E293B),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFF334155)),
+                ),
+                child: const Center(
+                  child: Text(
+                    'Wireless Touchpad\nDrag to move • Tap = Left Click • Double Tap = Right Click',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: () => _postJson('/mouse', {'click': 'left'}).catchError((_) {}),
+                  child: const Text('Left Click'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: () => _postJson('/mouse', {'click': 'right'}).catchError((_) {}),
+                  child: const Text('Right Click'),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
