@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:open_filex/open_filex.dart';
+import 'app_logic.dart';
 
 const int currentBuild = int.fromEnvironment('APP_BUILD', defaultValue: 0);
 const int httpPort = 8765;
@@ -79,15 +80,14 @@ class _MainShellState extends State<MainShell> {
   }
 
   bool _hasValidIp() {
-    final ip = _ipController.text.trim();
-    if (ip.isEmpty) {
-      _safeSetState(() => _status = 'Please enter your laptop IP or tap Auto-Find.');
+    if (!AppLogic.isValidHost(_ipController.text)) {
+      _safeSetState(() => _status = 'Please enter a valid laptop IP or tap Auto-Find.');
       return false;
     }
     return true;
   }
 
-  String get _baseUrl => 'http://${_ipController.text.trim()}:$httpPort';
+  String get _baseUrl => AppLogic.buildBaseUrl(_ipController.text, port: httpPort);
 
   Future<void> _autoDiscoverLaptop() async {
     setState(() => _status = 'Scanning Wi-Fi for laptop...');
@@ -158,10 +158,9 @@ class _MainShellState extends State<MainShell> {
       final body = await res.transform(utf8.decoder).join();
       final data = jsonDecode(body) as Map<String, dynamic>;
       final tag = (data['tag_name'] as String?) ?? '';
-      final latestBuild = int.tryParse(tag.split('.').last) ?? 0;
       if (mounted) setState(() => _latestTag = tag);
 
-      if (latestBuild > currentBuild) {
+      if (AppLogic.isNewerRelease(tag, currentBuild)) {
         final assets = (data['assets'] as List?) ?? [];
         final apkAsset = assets.cast<Map<String, dynamic>>().firstWhere(
               (a) => (a['name'] as String? ?? '').endsWith('.apk'),
@@ -232,9 +231,12 @@ class _MainShellState extends State<MainShell> {
       _status = 'Connecting wirelessly...';
     });
     try {
-      final off = _turnOffScreen ? '1' : '0';
-      final aud = _audio ? '1' : '0';
-      final res = await _getJson('/connect?turn_off_screen=$off&audio=$aud&quality=$_quality');
+      final path = AppLogic.buildConnectPath(
+        turnOffScreen: _turnOffScreen,
+        audio: _audio,
+        quality: _quality,
+      );
+      final res = await _getJson(path);
       _safeSetState(() => _status = res != null ? 'Mirroring started on laptop!' : 'Laptop did not respond.');
     } catch (e) {
       _safeSetState(() => _status = 'Connection failed: $e');
@@ -318,7 +320,7 @@ class _MainShellState extends State<MainShell> {
 
   Future<void> _downloadLaptopFile(String name) async {
     if (!_hasValidIp()) return;
-    final safeName = name.split('/').last.split('\\').last;
+    final safeName = AppLogic.sanitizeLocalFilename(name);
     _safeSetState(() => _status = 'Downloading $safeName...');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
@@ -379,7 +381,7 @@ class _MainShellState extends State<MainShell> {
   }
 
   Future<void> _fireMouse(Map<String, dynamic> body) async {
-    if (_ipController.text.trim().isEmpty) return;
+    if (!AppLogic.isValidHost(_ipController.text)) return;
     try {
       await _postJson('/mouse', body);
     } catch (_) {}
@@ -389,7 +391,7 @@ class _MainShellState extends State<MainShell> {
     final now = DateTime.now();
     if (now.difference(_lastMouseSent).inMilliseconds < 25) return;
     _lastMouseSent = now;
-    _fireMouse({'dx': (delta.dx * 1.8).round(), 'dy': (delta.dy * 1.8).round()});
+    _fireMouse(AppLogic.scaleMouseDelta(delta.dx, delta.dy));
   }
 
   @override
