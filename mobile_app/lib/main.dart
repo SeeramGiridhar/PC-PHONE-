@@ -63,10 +63,11 @@ class _MainShellState extends State<MainShell> {
   bool _transferActive = false;
   bool _cancelRequested = false;
   bool _turnOffScreen = false;
-  bool _audio = true;
+  String _audioMode = 'phone';
   String _quality = '720p';
   List<Map<String, dynamic>> _laptopFiles = [];
   List<Map<String, dynamic>> _transferHistory = [];
+  List<Map<String, dynamic>> _releaseHistory = [];
 
   @override
   void initState() {
@@ -109,7 +110,11 @@ class _MainShellState extends State<MainShell> {
       if (await pf.exists()) {
         final prefs = jsonDecode(await pf.readAsString()) as Map<String, dynamic>;
         _safeSetState(() {
-          _audio = (prefs['audio'] as bool?) ?? true;
+          final mode = (prefs['audio_mode'] as String?) ??
+              (((prefs['audio'] as bool?) ?? false) ? 'laptop' : 'phone');
+          if (mode == 'phone' || mode == 'laptop' || mode == 'both') {
+            _audioMode = mode;
+          }
           _turnOffScreen = (prefs['turn_off_screen'] as bool?) ?? false;
           final q = (prefs['quality'] as String?) ?? '720p';
           if (q == '480p' || q == '720p' || q == '1080p') _quality = q;
@@ -122,7 +127,8 @@ class _MainShellState extends State<MainShell> {
     try {
       final pf = File('${Directory.systemTemp.path}/mirror_prefs.json');
       await pf.writeAsString(jsonEncode({
-        'audio': _audio,
+        'audio': _audioMode != 'phone',
+        'audio_mode': _audioMode,
         'turn_off_screen': _turnOffScreen,
         'quality': _quality,
       }));
@@ -239,7 +245,7 @@ class _MainShellState extends State<MainShell> {
     try {
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
       final req = await client.getUrl(
-        Uri.parse('https://api.github.com/repos/SeeramGiridhar/PC-PHONE-/releases/latest'),
+        Uri.parse('https://api.github.com/repos/SeeramGiridhar/PC-PHONE-/releases?per_page=30'),
       );
       req.headers.set('User-Agent', 'PhoneMirrorRemote');
       final res = await req.close();
@@ -252,10 +258,19 @@ class _MainShellState extends State<MainShell> {
       }
 
       final body = await res.transform(utf8.decoder).join();
-      final data = jsonDecode(body) as Map<String, dynamic>;
+      final releases = (jsonDecode(body) as List).cast<Map<String, dynamic>>();
+      if (releases.isEmpty) {
+        if (autoDownload) {
+          _safeSetState(() => _updateStatus = 'No releases published yet.');
+        }
+        client.close();
+        return;
+      }
+
+      final data = releases.first;
       final tag = (data['tag_name'] as String?) ?? '';
       final notes = (data['body'] as String?) ?? 'No release notes provided.';
-      final pubDate = AppLogic.formatReleaseDate((data['published_at'] as String?) ?? '');
+      final pubDate = AppLogic.formatReleaseDateTime((data['published_at'] as String?) ?? '');
       final assets = (data['assets'] as List?) ?? [];
       final apkAsset = assets.cast<Map<String, dynamic>>().firstWhere(
             (a) => (a['name'] as String? ?? '').endsWith('.apk'),
@@ -263,12 +278,27 @@ class _MainShellState extends State<MainShell> {
           );
       final apkSize = (apkAsset['size'] as int?) ?? 0;
 
+      final historyItems = releases.map((rel) {
+        final rAssets = (rel['assets'] as List?) ?? [];
+        final rApk = rAssets.cast<Map<String, dynamic>>().firstWhere(
+              (a) => (a['name'] as String? ?? '').endsWith('.apk'),
+              orElse: () => {},
+            );
+        return <String, dynamic>{
+          'tag': (rel['tag_name'] as String?) ?? '',
+          'date': AppLogic.formatReleaseDateTime((rel['published_at'] as String?) ?? ''),
+          'size': (rApk['size'] as int?) ?? 0,
+          'notes': ((rel['body'] as String?) ?? '').trim(),
+        };
+      }).toList();
+
       final hasUpdate = AppLogic.isNewerRelease(tag, currentBuild);
       _safeSetState(() {
         _latestTag = tag;
         _releaseNotes = notes;
         _releaseDate = pubDate;
         _apkSizeBytes = apkSize;
+        _releaseHistory = historyItems;
         _updateBannerVisible = hasUpdate;
       });
 
@@ -375,7 +405,8 @@ class _MainShellState extends State<MainShell> {
     try {
       final path = AppLogic.buildConnectPath(
         turnOffScreen: _turnOffScreen,
-        audio: _audio,
+        audio: _audioMode != 'phone',
+        audioMode: _audioMode,
         quality: _quality,
       );
       final res = await _getJson(path);
@@ -866,18 +897,37 @@ class _MainShellState extends State<MainShell> {
                   _applySettingsIfMirroring();
                 },
               ),
-              SwitchListTile(
-                title: const Text('Play Audio on Laptop'),
-                subtitle: Text(
-                  _audio ? 'ON: Sound plays on Laptop' : 'OFF: Sound stays on Phone (Reels/Videos)',
-                  style: const TextStyle(fontSize: 12),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text('Audio Output', style: TextStyle(fontSize: 16)),
+                    const SizedBox(height: 2),
+                    Text(
+                      _audioMode == 'phone'
+                          ? 'Phone Only: Reels/videos stay on Phone (Laptop silent)'
+                          : _audioMode == 'laptop'
+                              ? 'Laptop Only: Sound plays on Laptop (Phone silent)'
+                              : 'Both: Sound plays on Phone + Laptop',
+                      style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                    ),
+                    const SizedBox(height: 8),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'phone', label: Text('Phone Only')),
+                        ButtonSegment(value: 'laptop', label: Text('Laptop')),
+                        ButtonSegment(value: 'both', label: Text('Both')),
+                      ],
+                      selected: {_audioMode},
+                      onSelectionChanged: (s) {
+                        setState(() => _audioMode = s.first);
+                        _saveMirrorPrefs();
+                        _applySettingsIfMirroring();
+                      },
+                    ),
+                  ],
                 ),
-                value: _audio,
-                onChanged: (v) {
-                  setState(() => _audio = v);
-                  _saveMirrorPrefs();
-                  _applySettingsIfMirroring();
-                },
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -1136,7 +1186,7 @@ class _MainShellState extends State<MainShell> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   const Text(
-                    "What's New & Issues Fixed",
+                    "Latest Release Details",
                     style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Color(0xFFF8FAFC)),
                   ),
                   const SizedBox(height: 8),
@@ -1149,6 +1199,97 @@ class _MainShellState extends State<MainShell> {
             ),
           ),
         ],
+        const SizedBox(height: 16),
+        Card(
+          color: const Color(0xFF1E293B),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: const [
+                Text(
+                  'All Features in Phone Mirror Pro',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Color(0xFFF8FAFC)),
+                ),
+                SizedBox(height: 8),
+                Text(
+                  '• Wireless Screen Mirror (480p / 720p / 1080p @ 60fps, Zero Buffer)\n'
+                  '• Auto-Find Laptop on Wi-Fi + QR Scanner + Last IP Memory\n'
+                  '• Smart Audio Routing: Phone Only / Laptop Only / Both\n'
+                  '• Turn Off Phone Screen (-S) & Keep Awake (--stay-awake)\n'
+                  '• Resumable File & Video Transfer (Pause / Resume + Speed MB/s)\n'
+                  '• SHA-256 Integrity Check (Verified ✔) & Recent Transfer History\n'
+                  '• Two-way Clipboard Sync & In-App Signed Auto-Updates',
+                  style: TextStyle(fontSize: 12, color: Color(0xFFCBD5E1), height: 1.5),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        const Text(
+          'Full Version History (Latest → v1.0.1)',
+          style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Color(0xFFF8FAFC)),
+        ),
+        const SizedBox(height: 8),
+        ..._releaseHistory.map((rel) => Card(
+              color: const Color(0xFF1E293B),
+              margin: const EdgeInsets.only(bottom: 8),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          rel['tag'] as String? ?? '',
+                          style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF10B981)),
+                        ),
+                        Text(
+                          '${rel['date']} • ${AppLogic.formatBytesMb((rel['size'] as int?) ?? 0)}',
+                          style: const TextStyle(fontSize: 11, color: Color(0xFF38BDF8)),
+                        ),
+                      ],
+                    ),
+                    if ((rel['notes'] as String? ?? '').isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        rel['notes'] as String,
+                        style: const TextStyle(fontSize: 12, color: Color(0xFFCBD5E1), height: 1.4),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            )),
+        const Card(
+          color: Color(0xFF1E293B),
+          child: Padding(
+            padding: EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text('v1.0.1 – v1.0.4 (Initial Builds)', style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF94A3B8))),
+                    Text('16 Dec 2026', style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8))),
+                  ],
+                ),
+                SizedBox(height: 6),
+                Text(
+                  '• One-click wireless ADB connect & scrcpy launcher\n'
+                  '• Android companion APK with QR scanner & HTTP trigger\n'
+                  '• Initial GitHub Actions CI APK build & auto-updater setup',
+                  style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8), height: 1.4),
+                ),
+              ],
+            ),
+          ),
+        ),
       ],
     );
   }

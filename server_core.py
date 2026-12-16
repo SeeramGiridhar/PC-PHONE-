@@ -131,6 +131,15 @@ def parse_range_header(range_hdr: str, total_size: int) -> tuple[int, int] | Non
     return start, end
 
 
+def resolve_audio_args(audio_mode: str | None, audio: bool = True) -> list[str]:
+    mode = (audio_mode or ("laptop" if audio else "phone")).strip().lower()
+    if mode == "phone":
+        return ["--no-audio"]
+    if mode == "both":
+        return ["--audio-source=playback", "--audio-dup", "--audio-buffer=35"]
+    return ["--audio-source=output", "--audio-buffer=35"]
+
+
 def build_scrcpy_args(
     scrcpy_exe: str,
     serial: str | None = None,
@@ -140,6 +149,7 @@ def build_scrcpy_args(
     quality: str = "720p",
     record_path: str | None = None,
     stay_awake: bool = True,
+    audio_mode: str | None = None,
 ) -> list[str]:
     args = [scrcpy_exe]
     if serial:
@@ -150,10 +160,7 @@ def build_scrcpy_args(
         args.append("--stay-awake")
     if turn_off_screen:
         args.append("-S")
-    if audio:
-        args.extend(["--audio-source=output", "--audio-buffer=35"])
-    else:
-        args.append("--no-audio")
+    args.extend(resolve_audio_args(audio_mode, audio=audio))
     args.extend([
         "--video-codec=h264",
         "--video-codec-options=i-frame-interval=1",
@@ -288,7 +295,6 @@ def create_control_server(
     is_mirroring_provider: Callable[[], bool] | None = None,
     on_transfer: Callable[[dict[str, Any]], None] | None = None,
     history_provider: Callable[[], list[dict[str, Any]]] | None = None,
-    on_toggle_audio: Callable[[bool], None] | None = None,
 ) -> ThreadingHTTPServer:
     dl_dir = downloads_dir or (Path.home() / "Downloads")
     local_history: list[dict[str, Any]] = []
@@ -339,9 +345,13 @@ def create_control_server(
 
             if path == "/connect":
                 qs = parse_qs(parsed.query)
+                audio_flag = qs.get("audio", ["1"])[0] == "1"
+                raw_mode = qs.get("audio_mode", [""])[0].strip().lower()
+                audio_mode = raw_mode if raw_mode in ("phone", "laptop", "both") else ("laptop" if audio_flag else "phone")
                 opts = {
                     "turn_off_screen": qs.get("turn_off_screen", ["0"])[0] == "1",
-                    "audio": qs.get("audio", ["1"])[0] == "1",
+                    "audio": audio_mode != "phone",
+                    "audio_mode": audio_mode,
                     "quality": qs.get("quality", ["720p"])[0],
                 }
                 on_connect(opts)
@@ -351,14 +361,6 @@ def create_control_server(
             if path == "/disconnect":
                 on_disconnect()
                 self._send_json(200, {"status": "disconnected"})
-                return
-
-            if path == "/audio":
-                qs = parse_qs(parsed.query)
-                enabled = qs.get("enabled", ["1"])[0] == "1"
-                if on_toggle_audio:
-                    on_toggle_audio(enabled)
-                self._send_json(200, {"status": "ok", "audio": enabled})
                 return
 
             if path == "/clipboard":

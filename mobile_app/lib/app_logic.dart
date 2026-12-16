@@ -15,10 +15,12 @@ class AppLogic {
     required bool turnOffScreen,
     required bool audio,
     required String quality,
+    String? audioMode,
   }) {
     final off = turnOffScreen ? '1' : '0';
-    final aud = audio ? '1' : '0';
-    return '/connect?turn_off_screen=$off&audio=$aud&quality=$quality';
+    final mode = audioMode ?? (audio ? 'laptop' : 'phone');
+    final aud = mode != 'phone' ? '1' : '0';
+    return '/connect?turn_off_screen=$off&audio=$aud&audio_mode=$mode&quality=$quality';
   }
 
   static int parseReleaseBuild(String tag) {
@@ -43,6 +45,17 @@ class AppLogic {
   static String formatReleaseDate(String isoDate) {
     if (isoDate.trim().isEmpty) return '';
     return isoDate.split('T').first;
+  }
+
+  static String formatReleaseDateTime(String isoDate) {
+    final parsed = DateTime.tryParse(isoDate.trim())?.toLocal();
+    if (parsed == null) return formatReleaseDate(isoDate);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    final mon = months[parsed.month - 1];
+    final hour12 = parsed.hour == 0 ? 12 : (parsed.hour > 12 ? parsed.hour - 12 : parsed.hour);
+    final amPm = parsed.hour >= 12 ? 'PM' : 'AM';
+    final min = parsed.minute.toString().padLeft(2, '0');
+    return '${parsed.day} $mon ${parsed.year}, $hour12:$min $amPm';
   }
 
   static String sha256Bytes(List<int> data) {

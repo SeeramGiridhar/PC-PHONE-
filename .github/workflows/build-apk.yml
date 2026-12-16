@@ -111,8 +111,9 @@ jobs:
         run: |
           {
             echo "### Phone Mirror Pro v1.0.${{ github.run_number }}"
+            echo "Built: $(TZ=Asia/Kolkata date '+%d %b %Y, %I:%M %p IST')"
             echo ""
-            echo "**Recent Changes & Fixes:**"
+            echo "**Changes & Fixes in this Release:**"
             git log -n 8 --pretty=format:"- %s"
           } > release_notes.txt
 

@@ -14,11 +14,14 @@ void main() {
 
     // Mirror tab controls
     expect(find.text('Turn off phone screen'), findsOneWidget);
-    expect(find.text('Play Audio on Laptop'), findsOneWidget);
-    expect(find.text('ON: Sound plays on Laptop'), findsOneWidget);
-    await tester.tap(find.text('Play Audio on Laptop'));
+    expect(find.text('Audio Output'), findsOneWidget);
+    expect(find.text('Phone Only'), findsOneWidget);
+    expect(find.text('Laptop'), findsOneWidget);
+    expect(find.text('Both'), findsOneWidget);
+    expect(find.text('Phone Only: Reels/videos stay on Phone (Laptop silent)'), findsOneWidget);
+    await tester.tap(find.text('Laptop'));
     await tester.pump();
-    expect(find.text('OFF: Sound stays on Phone (Reels/Videos)'), findsOneWidget);
+    expect(find.text('Laptop Only: Sound plays on Laptop (Phone silent)'), findsOneWidget);
     expect(find.text('480p'), findsOneWidget);
     expect(find.text('720p'), findsOneWidget);
     expect(find.text('1080p'), findsOneWidget);
@@ -36,6 +39,8 @@ void main() {
     await tester.tap(find.text('Updates'));
     await tester.pump();
     expect(find.text('Check & Update Now'), findsOneWidget);
+    expect(find.text('All Features in Phone Mirror Pro'), findsOneWidget);
+    expect(find.text('Full Version History (Latest → v1.0.1)'), findsOneWidget);
 
     // Drain auto-discovery timeout timer before test finishes
     await tester.pump(const Duration(seconds: 3));

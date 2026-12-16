@@ -137,7 +137,7 @@ class PhoneMirrorApp:
 
         self.on_top_var = tk.BooleanVar(value=True)
         self.screen_off_var = tk.BooleanVar(value=False)
-        self.audio_var = tk.BooleanVar(value=True)
+        self.audio_mode_var = tk.StringVar(value="phone")
         self.stay_awake_var = tk.BooleanVar(value=True)
         self.auto_reconnect_var = tk.BooleanVar(value=True)
         self.quality_var = tk.StringVar(value="720p")
@@ -149,17 +149,16 @@ class PhoneMirrorApp:
 
         r2 = tk.Frame(opt, bg="#1E293B")
         r2.pack(fill="x", pady=(4, 0))
-        tk.Checkbutton(
-            r2, text="Play phone audio on laptop", variable=self.audio_var,
-            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
-            activebackground="#1E293B", activeforeground="#E2E8F0",
-            font=("Segoe UI", 9), command=self._on_audio_checkbox
-        ).pack(side="left")
-        tk.Label(r2, text="Quality:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left", padx=(12, 6))
+        tk.Label(r2, text="Audio:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left")
+        ttk.Combobox(
+            r2, textvariable=self.audio_mode_var, values=["phone", "laptop", "both"],
+            state="readonly", width=8
+        ).pack(side="left", padx=(6, 14))
+        tk.Label(r2, text="Quality:", fg="#CBD5E1", bg="#1E293B", font=("Segoe UI", 9)).pack(side="left")
         ttk.Combobox(
             r2, textvariable=self.quality_var, values=["480p", "720p", "1080p"],
             state="readonly", width=7
-        ).pack(side="left")
+        ).pack(side="left", padx=(6, 0))
 
         r3 = tk.Frame(opt, bg="#1E293B")
         r3.pack(fill="x", pady=(4, 0))
@@ -386,22 +385,6 @@ class PhoneMirrorApp:
         done.wait(timeout=1.0)
         return result[0]
 
-    def _on_audio_checkbox(self) -> None:
-        enabled = self.audio_var.get()
-        self.set_status("Laptop audio: ON" if enabled else "Laptop audio: OFF (audio stays on phone)")
-        if self._is_mirroring():
-            threading.Thread(
-                target=lambda: self._start_scrcpy(self.active_serial),
-                daemon=True,
-            ).start()
-
-    def _on_remote_audio_toggle(self, enabled: bool) -> None:
-        def apply() -> None:
-            self.audio_var.set(enabled)
-            self._on_audio_checkbox()
-
-        self.root.after(0, apply)
-
     def _is_mirroring(self) -> bool:
         return self.scrcpy_proc is not None and self.scrcpy_proc.poll() is None
 
@@ -439,10 +422,11 @@ class PhoneMirrorApp:
             serial=serial,
             always_on_top=self.on_top_var.get(),
             turn_off_screen=self.screen_off_var.get(),
-            audio=self.audio_var.get(),
+            audio=self.audio_mode_var.get() != "phone",
             quality=self.quality_var.get(),
             record_path=record_path,
             stay_awake=self.stay_awake_var.get(),
+            audio_mode=self.audio_mode_var.get(),
         )
         try:
             flags = 0
@@ -549,9 +533,10 @@ class PhoneMirrorApp:
 
     def launch_one_click_wireless(self, opts: dict[str, Any] | None = None) -> None:
         if opts:
+            mode = str(opts.get("audio_mode") or ("laptop" if opts.get("audio", False) else "phone"))
             self.root.after(0, lambda: (
                 self.screen_off_var.set(bool(opts.get("turn_off_screen", False))),
-                self.audio_var.set(bool(opts.get("audio", True))),
+                self.audio_mode_var.set(mode if mode in ("phone", "laptop", "both") else "phone"),
                 self.quality_var.set(str(opts.get("quality", "720p"))),
             ))
 
@@ -783,7 +768,6 @@ class PhoneMirrorApp:
                 is_mirroring_provider=self._is_mirroring,
                 on_transfer=self._record_transfer,
                 history_provider=lambda: self.transfer_history,
-                on_toggle_audio=self._on_remote_audio_toggle,
             )
             threading.Thread(target=server.serve_forever, daemon=True).start()
         except OSError:
