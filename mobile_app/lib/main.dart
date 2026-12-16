@@ -49,6 +49,9 @@ class _MainShellState extends State<MainShell> {
   int _tabIndex = 0;
   String _status = 'Searching for laptop on Wi-Fi...';
   String _laptopName = '';
+  String _updateStatus = 'Tap "Check for Updates" to see the latest version.';
+  String _latestTag = '';
+  bool _checkingUpdate = false;
   bool _loading = false;
   bool _turnOffScreen = false;
   bool _audio = true;
@@ -111,20 +114,32 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<void> _checkForUpdate() async {
+  Future<void> _checkForUpdate({bool manual = false}) async {
+    if (mounted) {
+      setState(() {
+        _checkingUpdate = true;
+        if (manual) _updateStatus = 'Checking GitHub Releases...';
+      });
+    }
     try {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
       final req = await client.getUrl(
         Uri.parse('https://api.github.com/repos/SeeramGiridhar/PC-PHONE-/releases/latest'),
       );
       req.headers.set('User-Agent', 'PhoneMirrorRemote');
       final res = await req.close();
-      if (res.statusCode != 200) return;
+      if (res.statusCode != 200) {
+        if (mounted && manual) {
+          setState(() => _updateStatus = 'No releases found yet (HTTP ${res.statusCode}).');
+        }
+        return;
+      }
 
       final body = await res.transform(utf8.decoder).join();
       final data = jsonDecode(body) as Map<String, dynamic>;
       final tag = (data['tag_name'] as String?) ?? '';
       final latestBuild = int.tryParse(tag.split('.').last) ?? 0;
+      if (mounted) setState(() => _latestTag = tag);
 
       if (latestBuild > currentBuild) {
         final assets = (data['assets'] as List?) ?? [];
@@ -134,17 +149,33 @@ class _MainShellState extends State<MainShell> {
             );
         final downloadUrl = apkAsset['browser_download_url'] as String?;
         if (downloadUrl != null && mounted) {
-          setState(() => _status = 'Downloading update $tag...');
+          setState(() {
+            _status = 'Downloading update $tag...';
+            _updateStatus = 'Downloading $tag...';
+          });
           final apkReq = await client.getUrl(Uri.parse(downloadUrl));
           final apkRes = await apkReq.close();
           final file = File('${Directory.systemTemp.path}/phone-mirror-update.apk');
           await apkRes.pipe(file.openWrite());
-          if (mounted) setState(() => _status = 'Opening installer for $tag...');
+          if (mounted) {
+            setState(() {
+              _status = 'Opening installer for $tag...';
+              _updateStatus = 'Ready to install $tag!';
+            });
+          }
           await OpenFilex.open(file.path);
         }
+      } else if (mounted) {
+        setState(() => _updateStatus = 'You are on the latest version (v1.0.$currentBuild).');
       }
       client.close();
-    } catch (_) {}
+    } catch (e) {
+      if (mounted && manual) {
+        setState(() => _updateStatus = 'Update check failed: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
   }
 
   Future<Map<String, dynamic>?> _getJson(String path) async {
@@ -354,12 +385,14 @@ class _MainShellState extends State<MainShell> {
                 _buildConnectTab(),
                 _buildShareTab(),
                 _buildRemoteTab(),
+                _buildUpdatesTab(),
               ],
             ),
           ),
         ],
       ),
       bottomNavigationBar: BottomNavigationBar(
+        type: BottomNavigationBarType.fixed,
         backgroundColor: const Color(0xFF1E293B),
         selectedItemColor: const Color(0xFF10B981),
         unselectedItemColor: const Color(0xFF94A3B8),
@@ -367,8 +400,9 @@ class _MainShellState extends State<MainShell> {
         onTap: (i) => setState(() => _tabIndex = i),
         items: const [
           BottomNavigationBarItem(icon: Icon(Icons.cast_connected), label: 'Mirror'),
-          BottomNavigationBarItem(icon: Icon(Icons.swap_horiz), label: 'Share & Sync'),
+          BottomNavigationBarItem(icon: Icon(Icons.swap_horiz), label: 'Share'),
           BottomNavigationBarItem(icon: Icon(Icons.touch_app), label: 'Remote'),
+          BottomNavigationBarItem(icon: Icon(Icons.system_update), label: 'Updates'),
         ],
       ),
     );
@@ -613,6 +647,54 @@ class _MainShellState extends State<MainShell> {
                 ),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUpdatesTab() {
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Card(
+            color: const Color(0xFF1E293B),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('App Updates', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 10),
+                  Text('Installed Version: v1.0.$currentBuild', style: const TextStyle(color: Color(0xFFCBD5E1))),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Latest on GitHub: ${_latestTag.isEmpty ? "Not checked" : _latestTag}',
+                    style: const TextStyle(color: Color(0xFF38BDF8)),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(_updateStatus, style: const TextStyle(fontSize: 13, color: Color(0xFF94A3B8))),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          ElevatedButton.icon(
+            onPressed: _checkingUpdate ? null : () => _checkForUpdate(manual: true),
+            icon: const Icon(Icons.system_update_alt),
+            label: Text(
+              _checkingUpdate ? 'Checking...' : 'Check & Update Now',
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF10B981),
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 15),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
           ),
         ],
       ),
