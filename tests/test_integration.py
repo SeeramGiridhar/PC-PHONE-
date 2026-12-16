@@ -69,7 +69,10 @@ class TestEndToEndIntegration(unittest.TestCase):
                 with urllib.request.urlopen(f"{base}/connect?turn_off_screen=1&audio=1&quality=720p") as r:
                     self.assertEqual(json.loads(r.read().decode())["status"], "connecting")
                 self.assertTrue(state["mirroring"])
-                self.assertEqual(state["last_opts"], {"turn_off_screen": True, "audio": True, "quality": "720p"})
+                self.assertEqual(
+                    state["last_opts"],
+                    {"turn_off_screen": True, "audio": True, "audio_mode": "laptop", "quality": "720p"},
+                )
 
                 # Step 4: Upload file from phone to laptop
                 payload = b"x" * 131072  # 128 KB multi-chunk upload
