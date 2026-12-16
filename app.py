@@ -1,5 +1,7 @@
 import json
+import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -28,12 +30,13 @@ class PhoneMirrorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Phone Mirror Pro")
-        self.root.geometry("460x700")
+        self.root.geometry("460x785")
         self.root.resizable(False, False)
         self.root.configure(bg="#0F172A")
 
         self.scrcpy_proc: subprocess.Popen[bytes] | None = None
         self.active_serial: str | None = None
+        self.manual_disconnect = False
         self.shared_files: list[Path] = []
         self.is_recording = False
 
@@ -87,6 +90,8 @@ class PhoneMirrorApp:
         self.on_top_var = tk.BooleanVar(value=True)
         self.screen_off_var = tk.BooleanVar(value=False)
         self.audio_var = tk.BooleanVar(value=True)
+        self.stay_awake_var = tk.BooleanVar(value=True)
+        self.auto_reconnect_var = tk.BooleanVar(value=True)
         self.quality_var = tk.StringVar(value="1080p")
 
         chk_row1 = tk.Frame(opt_card, bg="#1E293B")
@@ -115,6 +120,19 @@ class PhoneMirrorApp:
             chk_row2, textvariable=self.quality_var, values=["720p", "1080p"],
             state="readonly", width=8
         ).pack(side="left")
+
+        chk_row3 = tk.Frame(opt_card, bg="#1E293B")
+        chk_row3.pack(fill="x", pady=(4, 0))
+        tk.Checkbutton(
+            chk_row3, text="Keep phone awake", variable=self.stay_awake_var,
+            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
+            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
+        ).pack(side="left")
+        tk.Checkbutton(
+            chk_row3, text="Auto-reconnect if dropped", variable=self.auto_reconnect_var,
+            fg="#E2E8F0", bg="#1E293B", selectcolor="#0F172A",
+            activebackground="#1E293B", activeforeground="#E2E8F0", font=("Segoe UI", 9)
+        ).pack(side="left", padx=(12, 0))
 
         # Quick Tools Row (Screenshot, Record, Send File)
         tools_row = tk.Frame(main, bg="#0F172A")
@@ -170,6 +188,27 @@ class PhoneMirrorApp:
             row, text="Connect", font=("Segoe UI", 9, "bold"),
             bg="#0EA5E9", fg="#FFFFFF", relief="flat", padx=10, pady=3,
             cursor="hand2", command=self.launch_wireless
+        ).pack(side="left", fill="x", expand=True)
+
+        # First-time wireless pairing row
+        pair_row = tk.Frame(card, bg="#1E293B")
+        pair_row.pack(fill="x", pady=(8, 0))
+        tk.Label(pair_row, text="Pair IP:Port:", fg="#94A3B8", bg="#1E293B", font=("Segoe UI", 8)).pack(side="left")
+        self.pair_addr_var = tk.StringVar()
+        tk.Entry(
+            pair_row, textvariable=self.pair_addr_var, width=18, bg="#0F172A", fg="#F8FAFC",
+            insertbackground="#F8FAFC", relief="flat", font=("Segoe UI", 8)
+        ).pack(side="left", padx=(4, 6), ipady=2)
+        tk.Label(pair_row, text="Code:", fg="#94A3B8", bg="#1E293B", font=("Segoe UI", 8)).pack(side="left")
+        self.pair_code_var = tk.StringVar()
+        tk.Entry(
+            pair_row, textvariable=self.pair_code_var, width=7, bg="#0F172A", fg="#F8FAFC",
+            insertbackground="#F8FAFC", relief="flat", font=("Segoe UI", 8)
+        ).pack(side="left", padx=(4, 6), ipady=2)
+        tk.Button(
+            pair_row, text="Pair", font=("Segoe UI", 8, "bold"),
+            bg="#8B5CF6", fg="#FFFFFF", relief="flat", padx=8, pady=2,
+            cursor="hand2", command=self.pair_device
         ).pack(side="left", fill="x", expand=True)
 
         # QR Code Card
@@ -252,8 +291,16 @@ class PhoneMirrorApp:
         return self.scrcpy_proc is not None and self.scrcpy_proc.poll() is None
 
     def stop_mirroring(self) -> None:
+        self.manual_disconnect = True
         if self._is_mirroring() and self.scrcpy_proc is not None:
-            self.scrcpy_proc.terminate()
+            if self.is_recording and os.name == "nt":
+                try:
+                    self.scrcpy_proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    self.scrcpy_proc.wait(timeout=4)
+                except Exception:
+                    self.scrcpy_proc.terminate()
+            else:
+                self.scrcpy_proc.terminate()
             self.scrcpy_proc = None
         self.is_recording = False
         self.root.after(0, lambda: self.record_btn.config(text="🎥 Record Screen", bg="#334155"))
@@ -266,7 +313,8 @@ class PhoneMirrorApp:
             self.set_status(f"ADB not found or failed: {exc}")
             return None
 
-    def _start_scrcpy(self, serial: str | None = None, record_path: str | None = None) -> bool:
+    def _start_scrcpy(self, serial: str | None = None, record_path: str | None = None, retry: int = 0) -> bool:
+        self.manual_disconnect = False
         if self._is_mirroring() and self.scrcpy_proc is not None:
             self.scrcpy_proc.terminate()
         self.active_serial = serial
@@ -278,29 +326,64 @@ class PhoneMirrorApp:
             audio=self.audio_var.get(),
             quality=self.quality_var.get(),
             record_path=record_path,
+            stay_awake=self.stay_awake_var.get(),
         )
         try:
-            self.scrcpy_proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+            self.scrcpy_proc = proc
+
+            def watch() -> None:
+                _, err = proc.communicate()
+                if self.manual_disconnect:
+                    return
+                if proc.returncode not in (0, None):
+                    err_txt = err.decode(errors="ignore").strip().splitlines()
+                    msg = err_txt[-1] if err_txt else "scrcpy disconnected"
+                    if self.auto_reconnect_var.get() and serial and retry < 3 and not record_path:
+                        self.set_status(f"Connection dropped ({msg}). Reconnecting ({retry + 1}/3)...")
+                        time.sleep(2.0)
+                        if not self.manual_disconnect:
+                            self._run_adb("connect", serial)
+                            self._start_scrcpy(serial, retry=retry + 1)
+                        return
+                    self.set_status(f"scrcpy error: {msg}")
+                elif self.scrcpy_proc is proc:
+                    self.set_status("Mirroring closed (Ready)")
+
+            threading.Thread(target=watch, daemon=True).start()
             return True
         except (FileNotFoundError, OSError) as exc:
             self.scrcpy_proc = None
             self.set_status(f"scrcpy not found or failed: {exc}")
             return False
 
+    def pair_device(self) -> None:
+        addr = self.pair_addr_var.get().strip()
+        code = self.pair_code_var.get().strip()
+        if not addr or not code:
+            messagebox.showwarning("Missing Info", "Enter Phone Pair IP:Port and 6-digit Pairing Code.")
+            return
+
+        def run() -> None:
+            self.set_status(f"Pairing with {addr}...")
+            res = self._run_adb("pair", addr, code)
+            if res is None:
+                return
+            out = (res.stdout + res.stderr).strip()
+            if "successfully paired" in out.lower():
+                self.set_status("Paired! Now click ⚡ One-Click Wireless.")
+                self.launch_one_click_wireless()
+            else:
+                self.set_status(f"Pair failed: {out or 'Check Pair IP:Port & Code'}")
+
+        threading.Thread(target=run, daemon=True).start()
+
     def launch_auto(self) -> None:
         def run() -> None:
             self.set_status("Launching scrcpy...")
-            if not self._start_scrcpy():
-                return
-            self.set_status("Phone mirror started")
-            if self.scrcpy_proc:
-                _, err = self.scrcpy_proc.communicate()
-                if self.scrcpy_proc.returncode not in (0, None):
-                    err_txt = err.decode(errors="ignore").strip().splitlines()
-                    msg = err_txt[-1] if err_txt else "No device found"
-                    self.set_status(f"Stopped: {msg}")
-                else:
-                    self.set_status("Ready")
+            if self._start_scrcpy():
+                self.set_status("Phone mirror started")
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -376,19 +459,22 @@ class PhoneMirrorApp:
                 if len(parts) >= 2 and parts[1] == "device" and ":" not in parts[0]:
                     self.set_status("USB found! Enabling wireless mode...")
                     self._run_adb("-s", parts[0], "tcpip", "5555")
+                    time.sleep(1.5)
                     ip_res = self._run_adb("-s", parts[0], "shell", "ip", "route")
                     ip_out = ip_res.stdout if ip_res else ""
                     m = re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", ip_out)
                     if m:
                         ip = m.group(1)
                         target = f"{ip}:5555"
-                        res = self._run_adb("connect", target)
-                        if res and "connected" in (res.stdout + res.stderr).lower():
-                            self.root.after(0, lambda: (self.ip_var.set(ip), self.port_var.set("5555")))
-                            self._save_config(ip, "5555")
-                            if self._start_scrcpy(target):
-                                self.set_status(f"Mirroring {target} (you can unplug USB)...")
-                            return
+                        for _ in range(3):
+                            res = self._run_adb("connect", target)
+                            if res and "connected" in (res.stdout + res.stderr).lower():
+                                self.root.after(0, lambda: (self.ip_var.set(ip), self.port_var.set("5555")))
+                                self._save_config(ip, "5555")
+                                if self._start_scrcpy(target):
+                                    self.set_status(f"Mirroring {target} (you can unplug USB)...")
+                                return
+                            time.sleep(1.0)
 
             if CONFIG_FILE.exists():
                 try:

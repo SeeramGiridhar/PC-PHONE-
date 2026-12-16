@@ -83,16 +83,20 @@ def build_scrcpy_args(
     audio: bool = True,
     quality: str = "1080p",
     record_path: str | None = None,
+    stay_awake: bool = True,
 ) -> list[str]:
     args = [scrcpy_exe]
     if serial:
         args.extend(["-s", serial])
     if always_on_top:
         args.append("--always-on-top")
+    if stay_awake:
+        args.append("--stay-awake")
     if turn_off_screen:
         args.append("-S")
     if not audio:
         args.append("--no-audio")
+    args.extend(["--video-codec=h264", "--max-fps=60"])
     if quality == "720p":
         args.extend(["--max-size=1280", "--video-bit-rate=4M"])
     elif quality == "1080p":
