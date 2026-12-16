@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 config.json
+*.jks
+*.keystore
+keystore-base64.txt
