@@ -138,7 +138,7 @@ class PhoneMirrorApp:
         self.on_top_var = tk.BooleanVar(value=True)
         self.screen_off_var = tk.BooleanVar(value=False)
         self.audio_mode_var = tk.StringVar(value="phone")
-        self.stay_awake_var = tk.BooleanVar(value=True)
+        self.stay_awake_var = tk.BooleanVar(value=False)
         self.auto_reconnect_var = tk.BooleanVar(value=True)
         self.quality_var = tk.StringVar(value="720p")
 
@@ -413,9 +413,15 @@ class PhoneMirrorApp:
             return None
 
     def _start_scrcpy(self, serial: str | None = None, record_path: str | None = None, retry: int = 0) -> bool:
+        old_proc = self.scrcpy_proc
+        self.scrcpy_proc = None
+        if old_proc is not None and old_proc.poll() is None:
+            try:
+                old_proc.terminate()
+                old_proc.wait(timeout=2)
+            except Exception:
+                pass
         self.manual_disconnect = False
-        if self._is_mirroring() and self.scrcpy_proc is not None:
-            self.scrcpy_proc.terminate()
         self.active_serial = serial
         args = build_scrcpy_args(
             SCRCPY_EXE,
@@ -437,7 +443,7 @@ class PhoneMirrorApp:
 
             def watch() -> None:
                 _, err = proc.communicate()
-                if self.manual_disconnect:
+                if self.manual_disconnect or self.scrcpy_proc is not proc:
                     return
                 if proc.returncode not in (0, None):
                     err_txt = err.decode(errors="ignore").strip().splitlines()
@@ -446,7 +452,7 @@ class PhoneMirrorApp:
                         delay = 1.5 if retry < 3 else 3.0
                         self.set_status(f"Connection dropped ({msg}). Reconnecting ({retry + 1}/10)...")
                         time.sleep(delay)
-                        if not self.manual_disconnect:
+                        if not self.manual_disconnect and self.scrcpy_proc is proc:
                             self._run_adb("reconnect", "offline")
                             self._run_adb("connect", serial)
                             self._start_scrcpy(serial, retry=retry + 1)

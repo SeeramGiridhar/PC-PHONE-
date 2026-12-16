@@ -29,6 +29,7 @@ class TestServerCore(unittest.TestCase):
             audio=False,
             quality="720p",
             record_path="video.mp4",
+            stay_awake=True,
         )
         self.assertEqual(args[0], "scrcpy.exe")
         self.assertIn("-s", args)

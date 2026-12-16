@@ -148,7 +148,7 @@ def build_scrcpy_args(
     audio: bool = True,
     quality: str = "720p",
     record_path: str | None = None,
-    stay_awake: bool = True,
+    stay_awake: bool = False,
     audio_mode: str | None = None,
 ) -> list[str]:
     args = [scrcpy_exe]
