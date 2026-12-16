@@ -327,7 +327,8 @@ class PhoneMirrorApp:
 
     def _run_adb(self, *adb_args: str, text: bool = True) -> subprocess.CompletedProcess[Any] | None:
         try:
-            return subprocess.run([ADB_EXE, *adb_args], capture_output=True, text=text)
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            return subprocess.run([ADB_EXE, *adb_args], capture_output=True, text=text, creationflags=flags)
         except (FileNotFoundError, OSError) as exc:
             self.set_status(f"ADB not found or failed: {exc}")
             return None
@@ -348,7 +349,9 @@ class PhoneMirrorApp:
             stay_awake=self.stay_awake_var.get(),
         )
         try:
-            flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            flags = 0
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
             self.scrcpy_proc = proc
 
