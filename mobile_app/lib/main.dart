@@ -60,6 +60,7 @@ class _MainShellState extends State<MainShell> {
   String _transferStats = '';
   bool _checkingUpdate = false;
   bool _loading = false;
+  bool _pickingFile = false;
   bool _transferActive = false;
   bool _cancelRequested = false;
   bool _turnOffScreen = false;
@@ -466,13 +467,16 @@ class _MainShellState extends State<MainShell> {
   }
 
   Future<void> _sendFileToLaptop() async {
-    if (!_hasValidIp() || _transferActive) return;
+    if (!_hasValidIp() || _transferActive || _pickingFile) return;
     FilePickerResult? picked;
+    _safeSetState(() => _pickingFile = true);
     try {
       picked = await FilePicker.platform.pickFiles();
     } catch (e) {
       _safeSetState(() => _status = 'File picker error: $e');
       return;
+    } finally {
+      _safeSetState(() => _pickingFile = false);
     }
     if (picked == null || picked.files.isEmpty || picked.files.single.path == null) return;
     final file = File(picked.files.single.path!);
@@ -997,7 +1001,7 @@ class _MainShellState extends State<MainShell> {
           children: [
             Expanded(
               child: ElevatedButton.icon(
-                onPressed: _transferActive ? null : _sendFileToLaptop,
+                onPressed: (_transferActive || _pickingFile) ? null : _sendFileToLaptop,
                 icon: const Icon(Icons.upload_file),
                 label: const Text('Send File / Video (Resumable)', style: TextStyle(fontWeight: FontWeight.bold)),
                 style: ElevatedButton.styleFrom(
